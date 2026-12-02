@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Archive,
   Cloud,
@@ -29,6 +30,7 @@ import type {
   CloudConfig,
   CloudFile,
   ExportOptions,
+  ExportProgress,
   NotetypeInfo,
   SyncDir,
   TagStat,
@@ -87,6 +89,10 @@ export function BackupModal({
   const [expIncludeTags, setExpIncludeTags] = useState(true);
   const [expIncludeProgress, setExpIncludeProgress] = useState(true);
   const [expRichText, setExpRichText] = useState(true);
+  const [expIncludeAnalysis, setExpIncludeAnalysis] = useState(true);
+  /** 导出期间后端逐行/分阶段推来的进度 */
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const unlistenProgress = useRef<(() => void) | null>(null);
 
   /** WebDAV 配置与远端列表 */
   const [cloud, setCloud] = useState<CloudConfig>({
@@ -146,6 +152,23 @@ export function BackupModal({
       alive = false;
     };
   }, [open, settings.dir]);
+
+  // 导出进度事件只在面板打开期间听；后端每写一批卡片推一次，避免一千张卡只看到转圈
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    void listen<ExportProgress>("tiku-export-progress", (e) => {
+      if (alive) setExportProgress(e.payload);
+    }).then((off) => {
+      if (alive) unlistenProgress.current = off;
+      else off();
+    });
+    return () => {
+      alive = false;
+      unlistenProgress.current?.();
+      unlistenProgress.current = null;
+    };
+  }, [open]);
 
   // 云端配置只在打开面板时读一次：它是存后端的，
   // 如果挂到 settings.dir 的依赖上，改目录会把用户正在输入的账号密码冲掉
@@ -429,6 +452,7 @@ export function BackupModal({
       if (!dir || busy) return;
       setBusy(format);
       setNotice(null);
+      setExportProgress({ label: "准备中", done: 0, total: 1 });
       try {
         const options: ExportOptions = {
           deckId: scope === "deck" && deckId ? deckId : null,
@@ -438,8 +462,10 @@ export function BackupModal({
           includeTags: expIncludeTags,
           includeProgress: expIncludeProgress,
           richText: expRichText,
+          includeAnalysis: expIncludeAnalysis,
         };
         const res = await api.exportData(dir, format, options);
+        setExportProgress({ label: "完成", done: 1, total: 1 });
         setNotice({
           kind: "ok",
           text: `已导出 ${res.rows} 张卡片到 ${res.path}（${formatBytes(res.bytes)}）`,
@@ -461,6 +487,7 @@ export function BackupModal({
       expIncludeTags,
       expIncludeProgress,
       expRichText,
+      expIncludeAnalysis,
     ],
   );
 
@@ -800,6 +827,17 @@ export function BackupModal({
                   保留公式与填空标记
                   <span className="text-ink-faint">（不勾 = 转纯文本）</span>
                 </label>
+                <label className="flex items-center gap-1.5 text-[11.5px] text-ink-soft">
+                  <input
+                    type="checkbox"
+                    checked={expIncludeAnalysis}
+                    onChange={(e) => setExpIncludeAnalysis(e.target.checked)}
+                    data-export-flag="analysis"
+                    className="accent-ink"
+                  />
+                  带解析
+                  <span className="text-ink-faint">（填空提示 / 公式源码 / 解析备注）</span>
+                </label>
               </div>
             </div>
 
@@ -831,6 +869,26 @@ export function BackupModal({
                 JSON（完整）
               </button>
             </div>
+            {exportProgress && (busy === "csv" || busy === "json" || exportProgress.label === "完成") && (
+              <div data-export-progress className="mt-2">
+                <div className="mb-1 flex items-center justify-between text-[11px] text-ink-faint">
+                  <span>{exportProgress.label}</span>
+                  <span className="tabular-nums">
+                    {exportProgress.total > 0
+                      ? `${Math.round((exportProgress.done / exportProgress.total) * 100)}%`
+                      : ""}
+                  </span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-line/70">
+                  <div
+                    className="h-full rounded-full bg-accent transition-[width] duration-150"
+                    style={{
+                      width: `${exportProgress.total > 0 ? (exportProgress.done / exportProgress.total) * 100 : 0}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
             <p className="mt-1.5 text-[11px] leading-relaxed text-ink-faint">
               导出到 <code className="text-ink-soft">备份目录/导出/</code>
               。CSV 给人看，JSON 留着将来回灌；关掉「复习进度」的 JSON 不再是可回灌的完整备份。

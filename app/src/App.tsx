@@ -21,8 +21,10 @@ import { ContextMenu, type MenuItem } from "./components/ContextMenu";
 import { DeckPicker } from "./components/DeckPicker";
 import { DeckLimitsModal } from "./components/DeckLimitsModal";
 import { NewCardModal } from "./components/NewCardModal";
+import { ReviewLogModal } from "./components/ReviewLogModal";
 import { ReviewScreen } from "./components/ReviewScreen";
 import { Sidebar } from "./components/Sidebar";
+import { TrashModal } from "./components/TrashModal";
 import {
   loadSettings,
   saveSettings,
@@ -57,6 +59,8 @@ export default function App() {
 
   /** 数据面板开关 */
   const [backupOpen, setBackupOpen] = useState(false);
+  const [reviewLogOpen, setReviewLogOpen] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
   /** 正在改限额的卡组；null = 弹窗关闭 */
   const [limitsDeck, setLimitsDeck] = useState<DeckNode | null>(null);
   /** 备份偏好（目录、是否带图、保留份数、每日自动备份） */
@@ -72,6 +76,8 @@ export default function App() {
   const [searching, setSearching] = useState(false);
   /** 搜索命中高亮的 token：由后端按 jieba 切好，前端不自己切词 */
   const [tokens, setTokens] = useState<string[]>([]);
+  /** 后端是否把查询放宽成了单字匹配 */
+  const [searchDegraded, setSearchDegraded] = useState(false);
   /** 最近搜过的词（localStorage，最多 10 条） */
   const [history, setHistory] = useState<string[]>(() => loadHistory());
   /** 全库标签清单，侧栏与筛选下拉共用 */
@@ -149,6 +155,7 @@ export default function App() {
       if (!q) {
         setResults(null);
         setTokens([]);
+        setSearchDegraded(false);
         setSearching(false);
         return;
       }
@@ -164,6 +171,7 @@ export default function App() {
         if (seq !== searchSeq.current) return;
         setResults(hit.cards);
         setTokens(hit.tokens);
+        setSearchDegraded(hit.degraded);
         // 真出了结果才记历史：搜错字、搜索词半成品都不该留下
         if (hit.cards.length > 0) setHistory((h) => pushHistory(h, q));
       } catch (e) {
@@ -179,6 +187,7 @@ export default function App() {
     if (!query.trim()) {
       setResults(null);
       setTokens([]);
+      setSearchDegraded(false);
       setSearching(false);
       return;
     }
@@ -856,6 +865,8 @@ export default function App() {
         }
         onMoveDeck={handleMoveDeck}
         onOpenBackup={() => setBackupOpen(true)}
+        onOpenReviewLog={() => setReviewLogOpen(true)}
+        onOpenTrash={() => setTrashOpen(true)}
         onClose={() => setNavOpen(false)}
       />
 
@@ -876,6 +887,7 @@ export default function App() {
         query={query}
         onQueryChange={setQuery}
         tokens={tokens}
+        searchDegraded={searchDegraded}
         history={history}
         onPickHistory={(q) => setQuery(q)}
         onRemoveHistory={(q) => setHistory((h) => removeHistory(h, q))}
@@ -930,6 +942,15 @@ export default function App() {
         onRemoveTag={handleRemoveTag}
       />
 
+      <ReviewLogModal open={reviewLogOpen} onClose={() => setReviewLogOpen(false)} />
+      <TrashModal
+        open={trashOpen}
+        onRestored={() => {
+          void reloadAll().catch((e) => setError(String(e)));
+        }}
+        onClose={() => setTrashOpen(false)}
+      />
+
       <BackupModal
         open={backupOpen}
         settings={backupCfg}
@@ -944,6 +965,7 @@ export default function App() {
           setQuery("");
           setResults(null);
           setTokens([]);
+          setSearchDegraded(false);
           setPicked(new Set());
           setViewCard(null);
           setView("deck");

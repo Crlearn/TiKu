@@ -314,6 +314,10 @@ pub struct ExportOptions {
     pub include_progress: bool,
     #[serde(default = "yes")]
     pub rich_text: bool,
+    /// 是否带「解析」：cloze 提示、公式源码、`解析` / `备注` 字段。
+    /// 打印成卷子时关掉，备份迁移时保持开。
+    #[serde(default = "yes")]
+    pub include_analysis: bool,
     /// 范围是否连子卡组一起导（对 `deck_id` 生效）
     #[serde(default)]
     pub include_subdecks: bool,
@@ -351,6 +355,7 @@ impl Default for ExportOptions {
             include_tags: true,
             include_progress: true,
             rich_text: true,
+            include_analysis: true,
             include_subdecks: false,
             answer: default_answer(),
             choice_order: default_choice_order(),
@@ -426,15 +431,96 @@ fn subtree_deck_ids(conn: &Connection, deck_id: &str) -> Result<Vec<String>, Str
         .map_err(|e| e.to_string())
 }
 
+/// 去掉给用户看的「解析」信息：cloze 提示、`$…$` 里的 LaTeX 源码、
+/// `{{blank:N|提示}}` 的提示。只处理导出文本，不改库里的 doc。
+fn strip_analysis(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if let Some(body) = rest.strip_prefix("{{c") {
+            if let Some(end) = body.find("}}") {
+                let inner = &body[..end];
+                let number = inner.split("::").next().unwrap_or("");
+                let answer = inner.split("::").nth(1).unwrap_or("").split("::").next().unwrap_or("");
+                out.push_str("{{c");
+                out.push_str(number);
+                out.push_str("::");
+                out.push_str(answer);
+                out.push_str("}}");
+                i += 3 + end + 2;
+                continue;
+            }
+        }
+        if let Some(body) = rest.strip_prefix("{{blank:") {
+            if let Some(end) = body.find("}}") {
+                let inner = &body[..end];
+                let width = inner.split('|').next().unwrap_or("");
+                out.push_str("{{blank:");
+                out.push_str(width);
+                out.push_str("}}");
+                i += 8 + end + 2;
+                continue;
+            }
+        }
+        // 代码块是全库唯一「不解析」区，里面的 `$` 是字面量，不能当公式源码剥掉
+        if rest.starts_with("```") {
+            if let Some(end) = rest[3..].find("```") {
+                out.push_str(&rest[..3 + end + 3]);
+                i += 3 + end + 3;
+                continue;
+            }
+        }
+        // to_marker 会把正文里的 `$` 转义成 `\$`，这是公式的另一种写法
+        if rest.starts_with("\\$") {
+            if let Some(end) = rest[2..].find("\\$") {
+                out.push_str("〔公式〕");
+                i += 2 + end + 2;
+                continue;
+            }
+        }
+        if rest.starts_with("$$") {
+            if let Some(end) = rest[2..].find("$$") {
+                out.push_str("〔公式〕");
+                i += 2 + end + 2;
+                continue;
+            }
+        }
+        if rest.starts_with('$') {
+            if let Some(end) = rest[1..].find('$') {
+                out.push_str("〔公式〕");
+                i += 1 + end + 1;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 「解析 / 备注」是给人看的答案说明，关闭解析时不进导出。
+fn is_analysis_field(name: &str) -> bool {
+    matches!(name, "解析" | "备注")
+}
+
 /// 单元格里的正文：按 `rich_text` 决定保留标记还是拍平，
+/// 「带解析」关掉时去掉提示、公式源码和解析字段，
 /// 选择题的「选项」再按 `choice_order` 重排。
 fn cell_text(c: &db::CardSummary, name: &str, opt: &ExportOptions) -> String {
+    if !opt.include_analysis && is_analysis_field(name) {
+        return String::new();
+    }
     let v = c.fields.get(name).cloned().unwrap_or(Value::Null);
-    let s = if opt.rich_text {
+    let mut s = if opt.rich_text {
         crate::content::to_marker(&v, -1, true)
     } else {
         crate::content::to_plain(&v)
     };
+    if !opt.include_analysis {
+        s = strip_analysis(&s);
+    }
     if name == "选项" && opt.choice_order != "keep" {
         return reorder_options(&s, &opt.choice_order, seed_of(&c.id));
     }
@@ -548,6 +634,16 @@ pub fn export_csv(
     path: &Path,
     opt: &ExportOptions,
 ) -> Result<ExportResult, String> {
+    export_csv_with(conn, path, opt, |_, _, _| {})
+}
+
+/// 与 `export_csv` 相同，但在逐行写出时回调进度 `(阶段, 已完成, 总数)`。
+pub fn export_csv_with(
+    conn: &Connection,
+    path: &Path,
+    opt: &ExportOptions,
+    mut progress: impl FnMut(&str, usize, usize),
+) -> Result<ExportResult, String> {
     let cards = opt.pick(conn)?;
     let notetypes = db::list_notetypes(conn).map_err(|e| e.to_string())?;
     let decks = db::list_decks(conn).map_err(|e| e.to_string())?;
@@ -566,6 +662,9 @@ pub fn export_csv(
                 }
             }
         }
+    }
+    if !opt.include_analysis {
+        cols.retain(|k| !is_analysis_field(k));
     }
 
     let mut out = String::from("\u{feff}");
@@ -589,7 +688,8 @@ pub fn export_csv(
     out.push_str(&header.iter().map(|h| csv_cell(h)).collect::<Vec<_>>().join(","));
     out.push('\n');
 
-    for c in &cards {
+    for (idx, c) in cards.iter().enumerate() {
+        progress("写入卡片", idx + 1, cards.len());
         let mut row = vec![deck_label(&decks, &c.deck_id), c.notetype_name.clone()];
         if split {
             for name in &cols {
@@ -720,6 +820,17 @@ pub fn export_json(
     path: &Path,
     opt: &ExportOptions,
 ) -> Result<ExportResult, String> {
+    export_json_with(conn, path, opt, |_, _, _| {})
+}
+
+/// 与 `export_json` 相同；整表 dump 没法按行报数，按阶段回调进度。
+pub fn export_json_with(
+    conn: &Connection,
+    path: &Path,
+    opt: &ExportOptions,
+    mut progress: impl FnMut(&str, usize, usize),
+) -> Result<ExportResult, String> {
+    progress("读取卡片", 1, 4);
     let picked = opt.pick(conn)?;
     let keep: Vec<String> = picked.iter().map(|c| c.id.clone()).collect();
 
@@ -736,12 +847,25 @@ pub fn export_json(
             .map(|id| keep.iter().any(|k| k == id))
             .unwrap_or(false)
     });
-    if !opt.rich_text {
+    progress("整理结构", 2, 4);
+    if !opt.rich_text || !opt.include_analysis {
         for c in cards.iter_mut() {
             if let Some(map) = c.get_mut("fields").and_then(|f| f.as_object_mut()) {
+                if !opt.include_analysis {
+                    map.retain(|k, _| !is_analysis_field(k));
+                }
                 for v in map.values_mut() {
-                    let plain = crate::content::to_plain(v);
-                    *v = json!(plain);
+                    // 富文本 + 带解析时原样保留 doc JSON，那份才可用于回灌；
+                    // 只要关了其中一项就得拍平成给人类读的文本。
+                    let mut s = if opt.rich_text {
+                        crate::content::to_marker(v, -1, true)
+                    } else {
+                        crate::content::to_plain(v)
+                    };
+                    if !opt.include_analysis {
+                        s = strip_analysis(&s);
+                    }
+                    *v = json!(s);
                 }
             }
         }
@@ -758,6 +882,7 @@ pub fn export_json(
     let notetypes = dump_table(conn, "notetype", &["fields", "templates"], Some("deleted = 0"))
         .map_err(|e| e.to_string())?;
     // 复习记录跟着卡片走：软删的单元留着没有意义，导入时也不该复活
+    progress("读取复习记录", 3, 4);
     let reviews = if opt.include_progress {
         let mut rows =
             dump_table(conn, "review", &[], Some("deleted = 0")).map_err(|e| e.to_string())?;
@@ -789,6 +914,7 @@ pub fn export_json(
         "reviews": reviews,
     });
 
+    progress("写文件", 4, 4);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("建导出目录失败：{e}"))?;
     }
@@ -1490,6 +1616,63 @@ mod tests {
             pos("乙选项"),
             pos("甲选项")
         );
+
+        drop(conn);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_without_analysis_and_progress_callback() {
+        let dir = temp_base("analysis");
+        let db = db::Db::open(&dir.join("tiku.db")).unwrap();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "卷子", None).unwrap();
+        let nt: String = conn
+            .query_row("SELECT id FROM notetype WHERE type = 'QA'", [], |r| r.get(0))
+            .unwrap();
+        let fields = json!({
+            "问题": { "type": "doc", "content": [{ "type": "paragraph", "content": [
+                { "type": "cloze", "attrs": { "gid": 1, "hint": "提示文本" },
+                  "content": [{ "type": "text", "text": "答案" }] },
+                { "type": "text", "text": " 与 $x+y$ " }
+            ]}]},
+            "答案": { "type": "doc", "content": [{ "type": "paragraph",
+                "content": [{ "type": "text", "text": "答" }] }]},
+            "解析": "这段是解析",
+            "备注": "这段是备注"
+        });
+        // 两张卡，进度回调应该报两次，最后 done == total
+        db::create_card(&conn, &deck.id, &nt, fields.clone(), vec![]).unwrap();
+        db::create_card(&conn, &deck.id, &nt, fields, vec![]).unwrap();
+
+        let full = dir.join("full.csv");
+        export_csv(&conn, &full, &ExportOptions::default()).unwrap();
+        let full_text = fs::read_to_string(&full).unwrap();
+        assert!(full_text.contains("{{blank:2|提示文本}}"), "完整导出正文：{full_text}");
+        assert!(full_text.contains("\\$x+y\\$"));
+        assert!(full_text.contains("这段是解析"));
+        assert!(full_text.contains("解析,备注") || full_text.contains("解析"));
+
+        let lean = dir.join("lean.csv");
+        let mut seen = Vec::new();
+        export_csv_with(
+            &conn,
+            &lean,
+            &ExportOptions { include_analysis: false, ..Default::default() },
+            |label, done, total| seen.push((label.to_string(), done, total)),
+        )
+        .unwrap();
+        let lean_text = fs::read_to_string(&lean).unwrap();
+        assert!(lean_text.contains("{{blank:2}}"), "提示没剥掉：{lean_text}");
+        assert!(lean_text.contains("〔公式〕"), "公式源码没剥掉：{lean_text}");
+        assert!(!lean_text.contains("提示文本"));
+        assert!(!lean_text.contains("\\$x+y\\$"));
+        assert!(!lean_text.contains("这段是解析"), "解析字段还在：{lean_text}");
+        assert!(!lean_text.contains("这段是备注"), "备注字段还在：{lean_text}");
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|(label, done, total)| label == "写入卡片" && done <= total));
+        assert_eq!(seen.last().unwrap().1, 2);
 
         drop(conn);
         drop(db);

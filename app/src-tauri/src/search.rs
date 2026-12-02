@@ -22,6 +22,9 @@ use std::sync::OnceLock;
 pub struct SearchResult {
     pub cards: Vec<CardSummary>,
     pub tokens: Vec<String>,
+    /// 主查询无结果后是否已放宽为单字 AND。界面据此显式告警，
+    /// 否则用户只会觉得「这个词搜不到」，不知道结果其实被放宽过。
+    pub degraded: bool,
 }
 
 static JIEBA: OnceLock<Jieba> = OnceLock::new();
@@ -304,6 +307,7 @@ pub fn search(
         return Ok(SearchResult {
             cards: hits,
             tokens,
+            degraded: false,
         });
     }
 
@@ -314,6 +318,7 @@ pub fn search(
         return Ok(SearchResult {
             cards: Vec::new(),
             tokens,
+            degraded: false,
         });
     }
     let hits = run_match(conn, &fts_expr(&chars), filter, limit)?;
@@ -321,6 +326,7 @@ pub fn search(
         cards: hits,
         // 降级命中是按单字算的，高亮也得按单字，否则一片都不亮
         tokens: chars,
+        degraded: true,
     })
 }
 

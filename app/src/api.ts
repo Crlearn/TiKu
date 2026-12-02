@@ -13,6 +13,7 @@ import type {
   DeckStats,
   ExportOptions,
   ExportResult,
+  GcResult,
   GradeOutcome,
   GradePreview,
   NotetypeInfo,
@@ -20,10 +21,12 @@ import type {
   QueueMode,
   Rating,
   RestoreResult,
+  ReviewLogEntry,
   ReviewQuota,
   SearchResult,
   SyncDir,
   TagStat,
+  TrashItems,
   UploadResult,
   WrongCard,
 } from "./types";
@@ -64,6 +67,13 @@ export const api = {
   deleteCard: (id: string) => invoke<void>("delete_card", { id }),
   /** 批量软删，整批一个事务；返回真正被删掉的张数 */
   deleteCards: (ids: string[]) => invoke<number>("delete_cards", { ids }),
+  /** 回收站：软删的卡组与卡片 */
+  trash: () => invoke<TrashItems>("list_trash"),
+  restoreCard: (id: string) => invoke<void>("restore_card", { id }),
+  /** 恢复卡组及整棵子树，返回恢复的卡片数 */
+  restoreDeck: (id: string) => invoke<number>("restore_deck", { id }),
+  /** 媒体库垃圾回收；apply=false 只预览 */
+  mediaGc: (apply: boolean) => invoke<GcResult>("media_gc", { apply }),
   /** 批量移动到卡组，按传入顺序追加到末尾 */
   moveCards: (ids: string[], deckId: string) =>
     invoke<number>("move_cards", { ids, deckId }),
@@ -106,6 +116,9 @@ export const api = {
   /** 今日限额与进度。deckId 为 null 时统计全库。 */
   reviewQuota: (deckId?: string | null) =>
     invoke<ReviewQuota>("review_quota", { deckId: deckId ?? null }),
+  /** 历史复习记录；days = 0 表示全部，最多返回 limit 条 */
+  reviewLog: (days: number, limit = 500, cardId: string | null = null) =>
+    invoke<ReviewLogEntry[]>("review_history", { cardId, days, limit }),
   /** 某卡组的限额生效值与来源（自己设的 / 继承自上级 / 全局默认） */
   deckLimits: (deckId: string) => invoke<DeckLimits>("deck_limits", { deckId }),
   /** 写限额；传 null 表示清空 = 跟随上级 */

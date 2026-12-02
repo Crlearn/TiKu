@@ -47,6 +47,8 @@ export interface TagStat {
 export interface SearchResult {
   cards: CardSummary[];
   tokens: string[];
+  /** 主查询无结果后放宽为单字 AND；界面需要给出提示 */
+  degraded: boolean;
 }
 
 export interface DeckStats {
@@ -71,6 +73,8 @@ export interface ReviewQuota {
   review_available: number;
   /** 卡组子树内 wrong_count > 0 的复习单元数 */
   wrong_available: number;
+  /** 连续打卡天数（含今天；今天没学时按昨天算） */
+  study_streak: number;
 }
 
 /** 复习队列里的一个复习单元 */
@@ -193,6 +197,63 @@ export interface ExportOptions {
   includeProgress: boolean;
   /** true 保留 `$x$` / `{{c1::…}}` / 图片引用原样；false 转纯文本 */
   richText: boolean;
+  /** 带解析：cloze 提示 / 公式源码 / 解析、备注字段 */
+  includeAnalysis: boolean;
+}
+
+/** 媒体垃圾回收结果 */
+export interface GcResult {
+  candidates: number;
+  bytes: number;
+  removed: number;
+  freed: number;
+  errors: string[];
+}
+
+/** 回收站：软删的卡组 */
+export interface TrashDeck {
+  id: string;
+  name: string;
+  path: string;
+  deleted_at: number;
+  card_count: number;
+}
+
+/** 回收站：软删的卡片（所属卡组还在；跟卡组一起删的卡归到卡组那行） */
+export interface TrashCard {
+  id: string;
+  deck_name: string;
+  question: string;
+  deleted_at: number;
+}
+
+export interface TrashItems {
+  decks: TrashDeck[];
+  cards: TrashCard[];
+}
+
+/** 历史复习记录一行 */
+export interface ReviewLogEntry {
+  id: string;
+  card_id: string;
+  cloze_gid: number;
+  /** 题干纯文本预览 */
+  question: string;
+  rating: Rating;
+  state_before: string;
+  state_after: string;
+  interval_before: number;
+  interval_after: number;
+  duration: number;
+  /** 毫秒时间戳 */
+  reviewed_at: number;
+}
+
+/** 后端导出进度事件 */
+export interface ExportProgress {
+  label: string;
+  done: number;
+  total: number;
 }
 
 /** WebDAV 云同步配置。密码用应用密码，不是登录密码 */

@@ -54,6 +54,8 @@ interface Props {
   onBatchAction?: (action: "move" | "tag" | "delete") => void;
   /** 搜索命中高亮用的 token（由后端按 jieba 切好） */
   tokens?: string[];
+  /** 主查询无结果，后端已放宽为单字匹配 */
+  searchDegraded?: boolean;
   /** 最近搜过的词，输入框聚焦且为空时列出 */
   history?: string[];
   onPickHistory?: (query: string) => void;
@@ -175,6 +177,7 @@ export function CardList({
   onClearSelection,
   onBatchAction,
   tokens = [],
+  searchDegraded = false,
   history = [],
   onPickHistory,
   onRemoveHistory,
@@ -327,6 +330,19 @@ export function CardList({
         )}
       </header>
 
+      {quota && !searchMode && !isWrong && (
+        <div
+          data-daily-stats
+          className="flex items-center gap-3 border-b border-line/70 px-4 py-1.5 text-[11.5px] text-ink-faint min-[900px]:px-6"
+        >
+          <span>今日新学 <b className="font-medium tabular-nums text-ink-mid">{quota.new_done}</b></span>
+          <span className="text-line">·</span>
+          <span>今日复习 <b className="font-medium tabular-nums text-ink-mid">{quota.review_done}</b></span>
+          <span className="text-line">·</span>
+          <span>连续打卡 <b className="font-medium tabular-nums text-accent">{quota.study_streak}</b> 天</span>
+        </div>
+      )}
+
       <div className="relative border-b border-line/70">
         <div className="flex items-center gap-2 px-4 py-2 min-[900px]:px-6">
           <Search size={14} strokeWidth={1.8} className="shrink-0 text-ink-faint" />
@@ -402,6 +418,15 @@ export function CardList({
             </div>
           )}
         </div>
+
+        {searchMode && searchDegraded && !searching && (
+          <div
+            data-search-degraded
+            className="border-b border-[#e6d9c8] bg-[#fbf7f1] px-4 py-1.5 text-[11.5px] text-[#8a6b4f] min-[900px]:px-6"
+          >
+            没找到包含整个词的结果，已放宽为单字匹配；结果可能比预期更宽泛。
+          </div>
+        )}
 
         {/* 历史面板：只在「聚焦 + 还没输入」时出现，输入后立刻让位给结果 */}
         {histOpen && !searchMode && !isWrong && history.length > 0 && (

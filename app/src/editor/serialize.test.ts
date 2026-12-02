@@ -8,6 +8,7 @@ import {
   markerToDoc,
   nextClozeGid,
   normalizeTypedMath,
+  remapClozeGids,
   valueToDoc,
   valueToPlain,
   valueToPreviewSegments,
@@ -196,6 +197,27 @@ describe("cloze 组", () => {
   it("提示不一致会被点出来", () => {
     const doc = markerToDoc("{{c1::a::上}} {{c1::b::下}}");
     expect(clozeWarnings(doc).some((w) => w.includes("提示不一致"))).toBe(true);
+  });
+
+  it("跨卡粘贴重排 gid：同组仍同号，图片遮罩跟着换", () => {
+    const pasted = markerToDoc(
+      `{{c2::甲::提示}}{{c2::乙}}{{c5::丙}}![图](asset:a1.png){{oi:5,100,200,300,400,答}}`,
+    );
+    const { doc, nextGid } = remapClozeGids(pasted, 3);
+    expect(clozeGids(doc)).toEqual([3, 4]);
+    expect(nextGid).toBe(5);
+    const marker = docToMarker(doc);
+    expect(marker).toContain("{{c3::甲::提示}}");
+    expect(marker).toContain("{{c3::乙}}");
+    expect(marker).toContain("{{c4::丙}}");
+    expect(marker).toContain("{{oi:4,100,200,300,400,%E7%AD%94}}");
+  });
+
+  it("没有填空的粘贴原样返回", () => {
+    const doc = markerToDoc("普通文字 $x$");
+    const out = remapClozeGids(doc, 7);
+    expect(out.doc).toBe(doc);
+    expect(out.nextGid).toBe(7);
   });
 });
 

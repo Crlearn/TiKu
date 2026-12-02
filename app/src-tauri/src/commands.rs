@@ -3,7 +3,7 @@ use crate::db::{self, CardSummary, Db, DeckNode, DeckStats, NotetypeInfo};
 use crate::review;
 use crate::search;
 use crate::srs;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 fn lock<'a>(
     db: &'a State<'_, Db>,
@@ -120,6 +120,25 @@ pub fn delete_cards(db: State<Db>, ids: Vec<String>) -> Result<usize, String> {
     db::delete_cards(&conn, &ids).map_err(|e| e.to_string())
 }
 
+/// 回收站：软删的卡组与卡片（跟卡组一起删的卡归到卡组那一行）。
+#[tauri::command]
+pub fn list_trash(db: State<Db>) -> Result<db::TrashItems, String> {
+    let conn = lock(&db)?;
+    db::list_trash(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn restore_card(db: State<Db>, id: String) -> Result<(), String> {
+    let conn = lock(&db)?;
+    db::restore_card(&conn, &id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn restore_deck(db: State<Db>, id: String) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::restore_deck(&conn, &id).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn move_cards(db: State<Db>, ids: Vec<String>, deck_id: String) -> Result<usize, String> {
     let conn = lock(&db)?;
@@ -203,6 +222,18 @@ pub fn delete_tag(db: State<Db>, tag: String) -> Result<usize, String> {
 pub fn review_quota(db: State<Db>, deck_id: Option<String>) -> Result<review::Quota, String> {
     let conn = lock(&db)?;
     review::quota(&conn, deck_id.as_deref()).map_err(|e| e.to_string())
+}
+
+/// 历史复习记录（按时间倒序）。days = 0 = 全部。
+#[tauri::command]
+pub fn review_history(
+    db: State<Db>,
+    card_id: Option<String>,
+    days: i64,
+    limit: i64,
+) -> Result<Vec<review::HistoryEntry>, String> {
+    let conn = lock(&db)?;
+    review::history(&conn, card_id.as_deref(), days, limit).map_err(|e| e.to_string())
 }
 
 /// 限额的生效值与来历。界面要显示「当前生效 20 · 继承自「资料分析」」，
@@ -412,6 +443,13 @@ pub fn read_media(id: String) -> Result<tauri::ipc::Response, String> {
     crate::media::read_bytes(&crate::media::media_dir(), &id).map(tauri::ipc::Response::new)
 }
 
+/// 媒体库垃圾回收。`apply = false` 只预览，界面先报数再让用户确认清理。
+#[tauri::command]
+pub fn media_gc(db: State<Db>, apply: bool) -> Result<crate::media::GcResult, String> {
+    let conn = lock(&db)?;
+    crate::media::collect_garbage(&conn, &crate::media::media_dir(), apply)
+}
+
 // ---------------- 数据出口：备份与导出 ----------------
 
 /// 默认备份目录：`<data>/backups`（跟着数据库走，整个 TiKu 文件夹拷走就全带上了）
@@ -451,11 +489,20 @@ pub fn list_backups(dir: String) -> Vec<crate::backup::BackupEntry> {
 /// 文件名由后端生成：时间戳要跟备份保持同一种格式，放前端还得自己拼日期。
 #[tauri::command]
 pub fn export_data(
+    app: AppHandle,
     db: State<Db>,
     dir: String,
     format: String,
     options: crate::backup::ExportOptions,
 ) -> Result<crate::backup::ExportResult, String> {
+    // 前端在导出期间显示进度条；DB 锁还握在手里，所以事件只能走 AppHandle，
+    // 不能回头再调 invoke。发失败不影响导出本身。
+    let progress = |label: &str, done: usize, total: usize| {
+        let _ = app.emit(
+            "tiku-export-progress",
+            serde_json::json!({ "label": label, "done": done, "total": total }),
+        );
+    };
     let conn = lock(&db)?;
     let stamp: String = conn
         .query_row(
@@ -472,8 +519,8 @@ pub fn export_data(
     };
     let path = out_dir.join(format!("tiku-{stamp}.{ext}"));
     match ext {
-        "csv" => crate::backup::export_csv(&conn, &path, &options),
-        _ => crate::backup::export_json(&conn, &path, &options),
+        "csv" => crate::backup::export_csv_with(&conn, &path, &options, progress),
+        _ => crate::backup::export_json_with(&conn, &path, &options, progress),
     }
 }
 

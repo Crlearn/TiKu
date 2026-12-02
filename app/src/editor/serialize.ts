@@ -9,8 +9,8 @@
  * 所以这里与 `src-tauri/src/content.rs` 的规则必须逐条对齐，测试里也各写一份。
  */
 
-import type { Mark, Node as PMNode } from "prosemirror-model";
-import { MARK_ORDER, parseContent, type MarkName, type Segment } from "../lib/content";
+import { Fragment, type Mark, type Node as PMNode } from "prosemirror-model";
+import { MARK_ORDER, parseContent, type MarkName, type OiRegion, type Segment } from "../lib/content";
 import { emptyDoc, schema } from "./schema";
 
 // ---------------- 文字样式 ----------------
@@ -461,6 +461,57 @@ export function clozeGids(doc: PMNode): number[] {
 export function nextClozeGid(doc: PMNode): number {
   const gids = clozeGids(doc);
   return gids.length ? gids[gids.length - 1] + 1 : 1;
+}
+
+/**
+ * 外部粘贴专用：把带过来的 gid 全部换号，避免和当前卡已有的组撞车。
+ *
+ * 粘贴内容内部同号的仍然同号（本来就是一组，得分开就乱了），不同组按出现先后重排；
+ * 图片遮罩的 gid 与文字填空共用一套编号，必须一起换，否则图和字会被并成一个复习单元。
+ * 组内多处保持同号这一点也让「复制同组两处」不会变成两个复习单元。
+ */
+export function remapClozeGids(doc: PMNode, nextGid: number): { doc: PMNode; nextGid: number } {
+  const seen = new Set<number>();
+  doc.descendants((node) => {
+    if (node.type.name === "cloze") {
+      const gid = Number(node.attrs.gid);
+      if (Number.isFinite(gid) && gid > 0) seen.add(gid);
+    } else if (node.type.name === "image" && Array.isArray(node.attrs.regions)) {
+      for (const r of node.attrs.regions as OiRegion[]) {
+        if (Number.isFinite(r.gid) && r.gid > 0) seen.add(r.gid);
+      }
+    }
+    return true;
+  });
+  if (!seen.size) return { doc, nextGid };
+
+  const sorted = [...seen].sort((a, b) => a - b);
+  const map = new Map(sorted.map((g, i) => [g, nextGid + i]));
+  const walk = (node: PMNode): PMNode => {
+    let attrs = node.attrs;
+    if (node.type.name === "cloze" && map.has(Number(attrs.gid))) {
+      attrs = { ...attrs, gid: map.get(Number(attrs.gid)) };
+    } else if (node.type.name === "image" && Array.isArray(attrs.regions)) {
+      attrs = {
+        ...attrs,
+        regions: (attrs.regions as OiRegion[]).map((r) =>
+          map.has(r.gid) ? { ...r, gid: map.get(r.gid)! } : r,
+        ),
+      };
+    }
+    // 文本节点的 attrs 里带 text，只能走 copy；NodeType.create 明确拒绝造 text
+    // 文本节点的字存在 attrs.text 里，不需要也不能用 NodeType.create 重建
+    if (node.isText) return node;
+    let children: Fragment | null = null;
+    if (!node.isLeaf) {
+      const out: PMNode[] = [];
+      node.forEach((child) => out.push(walk(child)));
+      children = Fragment.fromArray(out);
+    }
+    if (attrs === node.attrs && children === null) return node;
+    return node.type.create(attrs, children, node.marks);
+  };
+  return { doc: walk(doc), nextGid: nextGid + sorted.length };
 }
 
 /**

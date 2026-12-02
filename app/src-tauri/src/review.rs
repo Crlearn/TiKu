@@ -7,6 +7,7 @@ use crate::db::now_ms;
 use crate::srs::{apply, interval_days, interval_label, Rating, Sched};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 // ---------------- 限额 ----------------
 
@@ -179,6 +180,8 @@ pub struct Quota {
     pub review_available: i64,
     /// 卡组子树内 wrong_count > 0 的复习单元数（错题集的量，不受限额约束）
     pub wrong_available: i64,
+    /// 连续打卡天数（含今天；今天还没学时按昨天算，隔天就断）
+    pub study_streak: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +329,131 @@ pub fn count_wrong(conn: &Connection, prefix: Option<&str>) -> rusqlite::Result<
     )
 }
 
+/// 连续打卡天数。一天只要有过评分（新卡首学也写 review_log）就算打卡。
+/// 今天还没学时从昨天往前数，避免一早打开界面就把昨天的连击清零；
+/// 前天及更早没学则断掉。日期统一用 SQLite 的本地日期，避免 UTC 把零点算错天。
+pub fn study_streak(conn: &Connection) -> rusqlite::Result<i64> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT date(reviewed_at / 1000, 'unixepoch', 'localtime')
+         FROM review_log WHERE deleted = 0",
+    )?;
+    let days: HashSet<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+
+    let mut cursor: String = conn.query_row("SELECT date('now','localtime')", [], |r| r.get(0))?;
+    if !days.contains(&cursor) {
+        cursor = conn.query_row("SELECT date('now','localtime','-1 day')", [], |r| r.get(0))?;
+    }
+    let mut streak = 0;
+    while days.contains(&cursor) {
+        streak += 1;
+        cursor = conn.query_row("SELECT date(?1, '-1 day')", params![cursor], |r| r.get(0))?;
+    }
+    Ok(streak)
+}
+
+/// 题干预览：老库的 `fields` 值是纯字符串，新库是 doc JSON，两种都要能吃。
+/// 字段顺序不能靠对象的迭代序（serde_json Map 按字母排），按常见「正面」字段名挑。
+pub(crate) fn question_preview(fields: &serde_json::Value) -> String {
+    let pick = |v: &serde_json::Value| -> String {
+        let s = crate::content::to_plain(v);
+        s.chars().take(120).collect()
+    };
+    match fields {
+        serde_json::Value::Object(map) => {
+            for key in ["问题", "题干", "正面", "内容", "题目"] {
+                if let Some(v) = map.get(key) {
+                    let s = pick(v);
+                    if !s.trim().is_empty() {
+                        return s;
+                    }
+                }
+            }
+            map.values()
+                .find_map(|v| {
+                    let s = pick(v);
+                    (!s.trim().is_empty()).then_some(s)
+                })
+                .unwrap_or_default()
+        }
+        _ => pick(fields),
+    }
+}
+
+/// 一条历史复习记录。题干走 `to_plain` 拍平：界面只需要一行预览，
+/// 不把 doc JSON 或公式标记塞进 IPC。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub id: String,
+    pub card_id: String,
+    pub cloze_gid: i64,
+    pub question: String,
+    pub rating: String,
+    pub state_before: String,
+    pub state_after: String,
+    /// 复习前后间隔（天）
+    pub interval_before: f64,
+    pub interval_after: f64,
+    pub duration: i64,
+    pub reviewed_at: i64,
+}
+
+/// 按时间倒序查复习日志。`days = 0` 表示全部；`card_id` 非空则只看那张卡。
+/// 软删的日志/卡片不露出来。
+pub fn history(
+    conn: &Connection,
+    card_id: Option<&str>,
+    days: i64,
+    limit: i64,
+) -> rusqlite::Result<Vec<HistoryEntry>> {
+    let since = if days > 0 {
+        Some(local_midnight_ms(conn, -(days - 1))?)
+    } else {
+        None
+    };
+    let mut sql = String::from(
+        "SELECT l.id, l.card_id, l.cloze_gid, l.rating,
+                COALESCE(l.state_before,''), COALESCE(l.state_after,''),
+                l.interval_before, l.interval_after, l.duration, l.reviewed_at, c.fields
+         FROM review_log l JOIN card c ON c.id = l.card_id
+         WHERE l.deleted = 0 AND c.deleted = 0",
+    );
+    if card_id.is_some() {
+        sql.push_str(" AND l.card_id = ?1");
+    }
+    if since.is_some() {
+        sql.push_str(" AND l.reviewed_at >= ?2");
+    }
+    sql.push_str(" ORDER BY l.reviewed_at DESC LIMIT ?3");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        rusqlite::params![card_id, since, limit.clamp(1, 2000)],
+        |r| {
+            let raw: String = r.get(10)?;
+            let fields: serde_json::Value =
+                serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+            Ok(HistoryEntry {
+                id: r.get(0)?,
+                card_id: r.get(1)?,
+                cloze_gid: r.get(2)?,
+                question: question_preview(&fields),
+                rating: r.get(3)?,
+                state_before: r.get(4)?,
+                state_after: r.get(5)?,
+                interval_before: r.get(6)?,
+                interval_after: r.get(7)?,
+                duration: r.get(8)?,
+                reviewed_at: r.get(9)?,
+            })
+        },
+    )?;
+    rows.collect()
+}
+
 pub fn quota(conn: &Connection, deck_id: Option<&str>) -> rusqlite::Result<Quota> {
     let prefix = subtree_prefix(conn, deck_id)?;
     let new_limit = resolve_limit(conn, deck_id, LimitKind::New)?;
@@ -344,6 +472,7 @@ pub fn quota(conn: &Connection, deck_id: Option<&str>) -> rusqlite::Result<Quota
         new_available: count_new_available(conn, prefix.as_ref())?,
         review_available: count_review_available(conn, prefix.as_ref(), today)?,
         wrong_available: count_wrong(conn, prefix.as_deref())?,
+        study_streak: study_streak(conn)?,
     })
 }
 
@@ -1055,5 +1184,84 @@ mod tests {
 
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn study_streak_counts_consecutive_local_days() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "连击", None).unwrap();
+        let cid = seed_card(&conn, &deck.id, "题", "答");
+
+        assert_eq!(study_streak(&conn).unwrap(), 0, "没有日志时是 0 天");
+
+        // 同一天复习多次只算一天；今天、昨天、前天连着学是 3 天
+        for day in [0, -1, -1, -2] {
+            log_for_test(&conn, &cid, day);
+        }
+        assert_eq!(study_streak(&conn).unwrap(), 3);
+
+        // 今天还没学：从昨天算起，不能一早就把连击清零
+        conn.execute(
+            "DELETE FROM review_log WHERE reviewed_at > ?1",
+            params![local_midnight_ms(&conn, 0).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(study_streak(&conn).unwrap(), 2);
+
+        // 前天断了，只剩昨天的 1 天
+        conn.execute(
+            "DELETE FROM review_log WHERE reviewed_at < ?1",
+            params![local_midnight_ms(&conn, -1).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(study_streak(&conn).unwrap(), 1);
+
+        // 软删的日志不计
+        conn.execute("UPDATE review_log SET deleted = 1", []).unwrap();
+        assert_eq!(study_streak(&conn).unwrap(), 0);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn history_filters_by_date_and_card() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "记录", None).unwrap();
+        let a = seed_card(&conn, &deck.id, "题甲", "答甲");
+        let b = seed_card(&conn, &deck.id, "题乙", "答乙");
+
+        log_for_test(&conn, &a, 0);
+        log_for_test(&conn, &a, 0);
+        log_for_test(&conn, &b, -10);
+
+        let all = history(&conn, None, 0, 50).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|e| e.question.contains("题甲")));
+        assert_eq!(history(&conn, None, 1, 50).unwrap().len(), 2);
+        assert_eq!(history(&conn, Some(&b), 0, 50).unwrap().len(), 1);
+        assert_eq!(history(&conn, Some(&b), 1, 50).unwrap().len(), 0);
+
+        conn.execute("UPDATE review_log SET deleted = 1 WHERE card_id = ?1", params![a])
+            .unwrap();
+        assert_eq!(history(&conn, None, 0, 50).unwrap().len(), 1);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn log_for_test(conn: &Connection, card_id: &str, day_offset: i64) {
+        conn.execute(
+            "INSERT INTO review_log (id, card_id, cloze_gid, rating, reviewed_at)
+             VALUES (?1, ?2, -1, 'good', ?3)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                card_id,
+                local_midnight_ms(conn, day_offset).unwrap() + 3_600_000,
+            ],
+        )
+        .unwrap();
     }
 }

@@ -852,17 +852,200 @@ pub fn delete_deck(conn: &Connection, id: &str) -> rusqlite::Result<usize> {
     let now = now_ms();
     let prefix = format!("{path}%");
     let tx = conn.unchecked_transaction()?;
+    // 先记下要软删的卡：单卡删除会清 FTS，整组删除以前不清，索引里会一直留着垃圾
+    let ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT c.id FROM card c JOIN deck d ON d.id = c.deck_id
+             WHERE c.deleted = 0 AND d.path LIKE ?1",
+        )?;
+        let rows = stmt.query_map(params![prefix], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let cards = tx.execute(
         "UPDATE card SET deleted = 1, updated_at = ?1
          WHERE deleted = 0 AND deck_id IN (SELECT id FROM deck WHERE path LIKE ?2)",
         params![now, prefix],
     )?;
+    for id in &ids {
+        crate::search::remove(&tx, id)?;
+    }
     tx.execute(
         "UPDATE deck SET deleted = 1, updated_at = ?1 WHERE path LIKE ?2",
         params![now, prefix],
     )?;
     tx.commit()?;
     Ok(cards)
+}
+
+/// 回收站里的一行。只需要能认出这是谁、什么时候删的。
+#[derive(Debug, Clone, Serialize)]
+pub struct TrashDeck {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub deleted_at: i64,
+    /// 随它一起软删的卡片数
+    pub card_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrashCard {
+    pub id: String,
+    pub deck_name: String,
+    pub question: String,
+    pub deleted_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrashItems {
+    pub decks: Vec<TrashDeck>,
+    /// 只列所属卡组还活着的卡；跟卡组一起删掉的卡归到卡组那一行
+    pub cards: Vec<TrashCard>,
+}
+
+pub fn list_trash(conn: &Connection) -> rusqlite::Result<TrashItems> {
+    let mut stmt = conn.prepare(
+        "SELECT d.id, d.name, d.path, d.updated_at,
+                (SELECT COUNT(*) FROM card c WHERE c.deleted = 1 AND c.deck_id IN
+                   (SELECT id FROM deck WHERE path LIKE d.path || '%')) AS cnt
+         FROM deck d
+         WHERE d.deleted = 1
+         ORDER BY d.updated_at DESC",
+    )?;
+    let decks = stmt
+        .query_map([], |r| {
+            Ok(TrashDeck {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                path: r.get(2)?,
+                deleted_at: r.get(3)?,
+                card_count: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let mut stmt = conn.prepare(
+        "SELECT c.id, d.name, c.fields, c.updated_at
+         FROM card c JOIN deck d ON d.id = c.deck_id
+         WHERE c.deleted = 1 AND d.deleted = 0
+         ORDER BY c.updated_at DESC",
+    )?;
+    let cards = stmt
+        .query_map([], |r| {
+            let raw: String = r.get(2)?;
+            let fields: serde_json::Value =
+                serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+            Ok(TrashCard {
+                id: r.get(0)?,
+                deck_name: r.get(1)?,
+                question: crate::review::question_preview(&fields),
+                deleted_at: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(TrashItems { decks, cards })
+}
+
+/// 恢复时只复活还在正文里的复习单元：编辑时主动删掉的 gid 不该跟着复活。
+fn revive_card(
+    conn: &Connection,
+    id: &str,
+    notetype_id: &str,
+    fields: &str,
+    tags: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let fields_v: serde_json::Value =
+        serde_json::from_str(fields).unwrap_or(serde_json::Value::Null);
+    let tags_v: Vec<String> = serde_json::from_str(tags).unwrap_or_default();
+    for gid in review_gids(conn, notetype_id, &fields_v)? {
+        conn.execute(
+            "UPDATE review SET deleted = 0, updated_at = ?1
+             WHERE card_id = ?2 AND cloze_gid = ?3 AND deleted = 1",
+            params![now, id, gid],
+        )?;
+    }
+    crate::search::upsert(conn, id, &fields_v, &tags_v)?;
+    Ok(())
+}
+
+/// 恢复一张卡。父级卡组若也被删了，先沿着 parent_id 把整条链恢复，否则卡片仍不可见。
+pub fn restore_card(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    let (deck_id, notetype_id, fields, tags): (String, String, String, String) = conn.query_row(
+        "SELECT deck_id, notetype_id, fields, tags FROM card WHERE id = ?1 AND deleted = 1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    restore_deck_chain(&tx, &deck_id, now)?;
+    tx.execute(
+        "UPDATE card SET deleted = 0, updated_at = ?1 WHERE id = ?2 AND deleted = 1",
+        params![now, id],
+    )?;
+    revive_card(&tx, id, &notetype_id, &fields, &tags, now)?;
+    tx.commit()
+}
+
+/// 把某个卡组的祖先整条链恢复（不碰兄弟卡组）。
+fn restore_deck_chain(conn: &Connection, id: &str, now: i64) -> rusqlite::Result<()> {
+    let mut cur = Some(id.to_string());
+    for _ in 0..64 {
+        let Some(deck_id) = cur else { break };
+        conn.execute(
+            "UPDATE deck SET deleted = 0, updated_at = ?1 WHERE id = ?2 AND deleted = 1",
+            params![now, deck_id],
+        )?;
+        cur = conn
+            .query_row(
+                "SELECT parent_id FROM deck WHERE id = ?1",
+                params![deck_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .flatten();
+    }
+    Ok(())
+}
+
+/// 恢复卡组连同整棵子树里的卡片。返回恢复的卡片数。
+pub fn restore_deck(conn: &Connection, id: &str) -> rusqlite::Result<usize> {
+    let path: String = conn.query_row(
+        "SELECT path FROM deck WHERE id = ?1 AND deleted = 1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    let prefix = format!("{path}%");
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    restore_deck_chain(&tx, id, now)?;
+    let rows: Vec<(String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT c.id, c.notetype_id, c.fields, c.tags
+             FROM card c JOIN deck d ON d.id = c.deck_id
+             WHERE c.deleted = 1 AND d.path LIKE ?1",
+        )?;
+        let it = stmt.query_map(params![prefix], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        it.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let n = tx.execute(
+        "UPDATE card SET deleted = 0, updated_at = ?1
+         WHERE deleted = 1 AND deck_id IN (SELECT id FROM deck WHERE path LIKE ?2)",
+        params![now, prefix],
+    )?;
+    for (cid, nt, fields, tags) in &rows {
+        revive_card(&tx, cid, nt, fields, tags, now)?;
+    }
+    tx.execute(
+        "UPDATE deck SET deleted = 0, updated_at = ?1 WHERE path LIKE ?2",
+        params![now, prefix],
+    )?;
+    tx.commit()?;
+    Ok(n)
 }
 
 pub fn update_card(
@@ -1830,6 +2013,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn trash_lists_and_restores_cards_and_decks() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let qa = list_notetypes(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.r#type == "QA")
+            .unwrap();
+        let root = create_deck(&conn, "根", None).unwrap();
+        let child = create_deck(&conn, "子", Some(&root.id)).unwrap();
+        let other = create_deck(&conn, "别的", None).unwrap();
+        let fields = serde_json::json!({ "问题": "人工智能定义是什么", "答案": "略" });
+        let a = create_card(&conn, &child.id, &qa.id, fields.clone(), vec![]).unwrap();
+        let b = create_card(&conn, &other.id, &qa.id, fields, vec![]).unwrap();
+
+        delete_card(&conn, &b).unwrap();
+        delete_deck(&conn, &child.id).unwrap();
+
+        let trash = list_trash(&conn).unwrap();
+        assert_eq!(trash.decks.len(), 1);
+        assert_eq!(trash.decks[0].card_count, 1);
+        assert_eq!(trash.cards.len(), 1, "跟卡组一起删的卡不重复出现在卡片区");
+        let fts_count = |id: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM card_fts WHERE card_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(fts_count(&a), 0, "整组软删没清 FTS，索引里留垃圾");
+        assert_eq!(fts_count(&b), 0);
+
+        restore_card(&conn, &b).unwrap();
+        assert_eq!(list_trash(&conn).unwrap().cards.len(), 0);
+        assert_eq!(list_cards(&conn, Some(&other.id)).unwrap().len(), 1);
+        assert_eq!(fts_count(&b), 1, "恢复时要把 FTS 索引装回去");
+        let hit = crate::search::search(
+            &conn,
+            "人工智能",
+            &CardFilter::default(),
+            10,
+        )
+        .unwrap();
+        assert!(hit.cards.iter().any(|r| r.id == b));
+
+        restore_deck(&conn, &child.id).unwrap();
+        assert!(list_decks(&conn).unwrap().iter().any(|d| d.id == child.id));
+        assert_eq!(list_cards(&conn, Some(&child.id)).unwrap().len(), 1);
+        let reviews: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM review WHERE card_id = ?1 AND deleted = 0",
+                params![a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reviews, 1, "恢复卡组时复习单元要一起复活");
+        assert_eq!(fts_count(&a), 1);
+        assert_eq!(list_trash(&conn).unwrap().decks.len(), 0);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A-2 验收：写入「人工智能」，查询「智能」「人工」「能」均能命中。
     #[test]
     fn search_hits_substrings_across_word_boundaries() {
@@ -2428,6 +2676,43 @@ mod tests {
             crate::review::resolve_limit_source(&conn, None, crate::review::LimitKind::New).unwrap();
         assert_eq!(src, "global");
         assert!(who.is_none());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn search_reports_when_fallback_is_used() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let nts = list_notetypes(&conn).unwrap();
+        let qa = nts.iter().find(|n| n.r#type == "QA").unwrap();
+        let deck = create_deck(&conn, "检索", None).unwrap();
+        create_card(
+            &conn,
+            &deck.id,
+            &qa.id,
+            serde_json::json!({"问题": "人工智能的定义", "答案": "略"}),
+            vec![],
+        )
+        .unwrap();
+
+        let direct = crate::search::search(
+            &conn,
+            "人工智能",
+            &CardFilter::default(),
+            10,
+        )
+        .unwrap();
+        assert!(!direct.degraded, "主查询命中时不该报降级");
+        let fallback = crate::search::search(
+            &conn,
+            "完全不存在的词",
+            &CardFilter::default(),
+            10,
+        )
+        .unwrap();
+        assert!(fallback.degraded, "降级成单字 AND 后必须告诉界面");
 
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);

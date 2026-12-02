@@ -4,7 +4,7 @@ import {
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { ChevronDown, ChevronRight, Database, Hash, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Database, Hash, History, Trash2, X } from "lucide-react";
 import type { DeckNode, DeckStats, TagStat } from "../types";
 
 interface Props {
@@ -32,6 +32,10 @@ interface Props {
   /** 折叠 / 展开一个卡组（写进 deck.collapsed） */
   onToggleCollapse: (deck: DeckNode) => void;
   onOpenBackup: () => void;
+  /** 打开历史复习记录 */
+  onOpenReviewLog: () => void;
+  /** 打开回收站 */
+  onOpenTrash: () => void;
   onClose: () => void;
 }
 
@@ -65,6 +69,8 @@ export function Sidebar({
   onMoveDeck,
   onToggleCollapse,
   onOpenBackup,
+  onOpenReviewLog,
+  onOpenTrash,
   onClose,
 }: Props) {
   const [adding, setAdding] = useState(false);
@@ -375,10 +381,28 @@ export function Sidebar({
       <button
         onClick={onOpenBackup}
         title="备份与导出"
-        className="mx-2 mb-2 flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-[12px] text-ink-faint transition hover:bg-black/[0.03] hover:text-ink-soft"
+        className="mx-2 flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-[12px] text-ink-faint transition hover:bg-black/[0.03] hover:text-ink-soft"
       >
         <Database size={13} strokeWidth={1.7} />
         数据与备份
+      </button>
+      <button
+        onClick={onOpenReviewLog}
+        title="查看历史复习记录"
+        data-open-review-log
+        className="mx-2 mb-2 flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-[12px] text-ink-faint transition hover:bg-black/[0.03] hover:text-ink-soft"
+      >
+        <History size={13} strokeWidth={1.7} />
+        复习记录
+      </button>
+      <button
+        onClick={onOpenTrash}
+        title="查看并恢复软删的卡组与卡片"
+        data-open-trash
+        className="mx-2 mb-2 flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-[12px] text-ink-faint transition hover:bg-black/[0.03] hover:text-ink-soft"
+      >
+        <Trash2 size={13} strokeWidth={1.7} />
+        回收站
       </button>
     </aside>
   );

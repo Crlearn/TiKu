@@ -13,7 +13,7 @@ import { baseKeymap, toggleMark } from "prosemirror-commands";
 import { history, redo, undo } from "prosemirror-history";
 import { InputRule, inputRules } from "prosemirror-inputrules";
 import { keymap } from "prosemirror-keymap";
-import type { Node as PMNode, ResolvedPos } from "prosemirror-model";
+import { Slice, type Node as PMNode, type ResolvedPos } from "prosemirror-model";
 import { NodeSelection, Plugin, TextSelection, EditorState, type Command } from "prosemirror-state";
 import { Decoration, DecorationSet, EditorView, type ViewMutationRecord } from "prosemirror-view";
 import {
@@ -37,7 +37,11 @@ import { getCodeColor, setCodeColor, useCodeColor } from "../lib/prefs";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { FormulaDialog } from "../components/FormulaDialog";
 import { emptyDoc, schema } from "./schema";
-import { isDocEmpty, nextClozeGid } from "./serialize";
+import { isDocEmpty, nextClozeGid, remapClozeGids } from "./serialize";
+
+/** 同编辑器内复制时塞进剪贴板的私有标记：用它区分「搬一段」和「从别的卡抄一段」 */
+const SELF_COPY_MIME = "application/x-tiku-editor";
+let editorSeq = 0;
 
 // ---------------- 输入规则：`$x$` 与 `$$x$$` ----------------
 
@@ -815,6 +819,8 @@ export function FieldEditor({
   const mount = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const lastDoc = useRef<PMNode | null>(null);
+  const editorId = useRef("");
+  const pastingSelf = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const cbs = useRef<Callbacks>({ onEditMath: () => {}, onEditHint: () => {}, onError: () => {} });
   const cbRef = useRef({ onChange, onSave, onError, allowCloze });
@@ -847,6 +853,7 @@ export function FieldEditor({
     const el = mount.current;
     if (!el) return;
 
+    editorId.current = `tiku-editor-${++editorSeq}`;
     const view = new EditorView(el, {
       state: EditorState.create({ doc: doc ?? emptyDoc(), plugins }),
       attributes: { class: "tiku-editor", spellcheck: "false" },
@@ -858,6 +865,15 @@ export function FieldEditor({
         code_block: codeView,
       },
       handleDOMEvents: {
+        // 给同编辑器内的复制/剪切打标记，粘贴时据此保留原 gid
+        copy(_view, event) {
+          event.clipboardData?.setData(SELF_COPY_MIME, editorId.current);
+          return false;
+        },
+        cut(_view, event) {
+          event.clipboardData?.setData(SELF_COPY_MIME, editorId.current);
+          return false;
+        },
         // 输入法合成期间别重算代码高亮（见 composing 的注释）
         compositionstart() {
           composing = true;
@@ -936,6 +952,8 @@ export function FieldEditor({
         return false;
       },
       handlePaste(view, event) {
+        pastingSelf.current =
+          event.clipboardData?.getData(SELF_COPY_MIME) === editorId.current;
         const items = Array.from(event.clipboardData?.items ?? []);
         const item = items.find((it) => it.type.startsWith("image/"));
         const file = item?.getAsFile();
@@ -950,6 +968,18 @@ export function FieldEditor({
           .catch((e) => cbRef.current.onError(e instanceof Error ? e.message : String(e)))
           .finally(() => setUploading(false));
         return true;
+      },
+      transformPasted(slice, view) {
+        // 同编辑器内搬动：复制/剪切/拖拽都留原 gid（同组一起遮的语义不能丢）
+        if (pastingSelf.current) {
+          pastingSelf.current = false;
+          return slice;
+        }
+        if (view.dragging) return slice;
+        // 从别的卡（或别的程序）贴进来的填空换号，不能和本卡已有的组撞车
+        const source = schema.topNodeType.create(null, slice.content);
+        const { doc: mapped } = remapClozeGids(source, nextClozeGid(view.state.doc));
+        return new Slice(mapped.content, slice.openStart, slice.openEnd);
       },
     });
 

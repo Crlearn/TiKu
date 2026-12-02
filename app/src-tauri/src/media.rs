@@ -8,6 +8,9 @@
 //!
 //! id 用 `uuid.ext`，扩展名由魔数嗅探决定，不信前端传的 Content-Type。
 
+use rusqlite::Connection;
+use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -81,6 +84,118 @@ pub fn read_bytes(dir: &Path, id: &str) -> Result<Vec<u8>, String> {
     std::fs::read(dir.join(id)).map_err(|e| format!("读取图片失败: {e}"))
 }
 
+/// 从任意 JSON 值里找 `asset:<uuid.ext>` 引用。老卡的 fields 是纯字符串，
+/// 新卡是 doc JSON，两种都可能在任意层出现，所以递归扫字符串而不是按字段名取。
+fn collect_asset_ids(v: &serde_json::Value, out: &mut HashSet<String>) {
+    match v {
+        serde_json::Value::String(s) => {
+            let mut rest = s.as_str();
+            while let Some(at) = rest.find("asset:") {
+                rest = &rest[at + 6..];
+                let id: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
+                    .collect();
+                if is_safe_id(&id) {
+                    out.insert(id.clone());
+                }
+                if id.is_empty() {
+                    let step = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                    rest = &rest[step..];
+                } else {
+                    rest = &rest[id.len()..];
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_asset_ids(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                collect_asset_ids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GcResult {
+    /// 没被任何在用卡片引用的图片数
+    pub candidates: usize,
+    /// 这些图片占的字节数
+    pub bytes: u64,
+    /// 实际删掉的张数（预览时为 0）
+    pub removed: usize,
+    /// 实际释放的字节数（预览时为 0）
+    pub freed: u64,
+    /// 删不掉的文件，逐个记下来给用户看
+    pub errors: Vec<String>,
+}
+
+/// 媒体库垃圾回收。只认 `data/media` 里名字合法的图片文件；
+/// 引用只看未软删的卡片——回收站里的卡被清掉后图片就视为无人使用。
+/// `apply = false` 只出预览，不动文件。
+pub fn collect_garbage(conn: &Connection, dir: &Path, apply: bool) -> Result<GcResult, String> {
+    let mut referenced = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT fields FROM card WHERE deleted = 0")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let raw = row.map_err(|e| e.to_string())?;
+            let fields: serde_json::Value =
+                serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+            collect_asset_ids(&fields, &mut referenced);
+        }
+    }
+
+    let mut orphans: Vec<(PathBuf, u64)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_safe_id(&name) || referenced.contains(&name) {
+                continue;
+            }
+            let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            orphans.push((entry.path(), bytes));
+        }
+    }
+    orphans.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let bytes = orphans.iter().map(|(_, n)| *n).sum();
+    let mut result = GcResult {
+        candidates: orphans.len(),
+        bytes,
+        removed: 0,
+        freed: 0,
+        errors: Vec::new(),
+    };
+    if apply {
+        for (path, size) in orphans {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    result.removed += 1;
+                    result.freed += size;
+                }
+                Err(e) => result
+                    .errors
+                    .push(format!("{}：{e}", path.file_name().unwrap_or_default().to_string_lossy())),
+            }
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +252,52 @@ mod tests {
         ] {
             assert!(read_bytes(&dir, bad).is_err(), "应拒绝: {bad}");
         }
+    }
+
+    #[test]
+    fn gc_keeps_referenced_images_and_cleans_orphans() {
+        let dir = tmp_dir();
+        let media = dir.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let keep = save_bytes(&media, PNG).unwrap();
+        let orphan = save_bytes(&media, PNG).unwrap();
+        // 名字不合法的文件不归 GC 管，别误删用户放进去的东西
+        std::fs::write(media.join("notes.txt"), b"x").unwrap();
+
+        let db = crate::db::Db::open(&dir.join("tiku.db")).unwrap();
+        let conn = db.0.lock().unwrap();
+        let qa = crate::db::list_notetypes(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.r#type == "QA")
+            .unwrap();
+        let deck = crate::db::create_deck(&conn, "图床", None).unwrap();
+        let cid = crate::db::create_card(
+            &conn,
+            &deck.id,
+            &qa.id,
+            serde_json::json!({ "问题": format!("![图](asset:{keep})"), "答案": "略" }),
+            vec![],
+        )
+        .unwrap();
+
+        let preview = collect_garbage(&conn, &media, false).unwrap();
+        assert_eq!(preview.candidates, 1);
+        assert_eq!(preview.removed, 0, "预览不能动文件");
+        let applied = collect_garbage(&conn, &media, true).unwrap();
+        assert_eq!(applied.removed, 1);
+        assert!(media.join(&keep).exists());
+        assert!(!media.join(&orphan).exists());
+        assert!(media.join("notes.txt").exists());
+
+        crate::db::delete_card(&conn, &cid).unwrap();
+        let after_delete = collect_garbage(&conn, &media, true).unwrap();
+        assert_eq!(after_delete.removed, 1, "删卡后图片应可回收");
+        assert!(!media.join(&keep).exists());
+
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
