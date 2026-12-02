@@ -32,7 +32,10 @@ export function TrashModal({ open, onRestored, onClose }: Props) {
   const load = useCallback(async () => {
     setError("");
     try {
-      setItems(await api.trash());
+      // 回收站和媒体 GC 预览一起拉：打开面板就能看到预计释放多少，不用先点一次检查
+      const [trashItems, gcPreview] = await Promise.all([api.trash(), api.mediaGc(false)]);
+      setItems(trashItems);
+      setGc(gcPreview);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -175,7 +178,7 @@ export function TrashModal({ open, onRestored, onClose }: Props) {
             <div className="min-w-0 flex-1">
               <p className="text-[12px] text-ink">媒体库清理</p>
               <p className="mt-0.5 text-[11px] leading-relaxed text-ink-faint">
-                删卡时图片不会立刻删。清理只认在用的卡片；回收站里的卡若含图片，恢复后图片会缺失。
+                只删无人引用的图片，不动任何卡片内容。回收站里的卡若含图片，恢复后会缺失，建议先恢复再清理。
               </p>
             </div>
             <button
@@ -204,7 +207,7 @@ export function TrashModal({ open, onRestored, onClose }: Props) {
                 ? `已清理 ${gc.removed} 张，释放 ${formatBytes(gc.freed)}`
                 : gc.candidates === 0
                   ? "没有可清理的图片"
-                  : `发现 ${gc.candidates} 张无人引用的图片，占 ${formatBytes(gc.bytes)}`}
+                  : `预计可释放 ${formatBytes(gc.bytes)}（${gc.candidates} 张无人引用的图片）`}
               {gc.errors.length > 0 && ` · ${gc.errors.length} 张删除失败`}
             </p>
           )}

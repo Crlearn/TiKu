@@ -182,6 +182,8 @@ pub struct Quota {
     pub wrong_available: i64,
     /// 连续打卡天数（含今天；今天还没学时按昨天算，隔天就断）
     pub study_streak: i64,
+    /// 累计学习天数：有评分记录的不同本地日期数，只增不减（与连击无关）
+    pub total_study_days: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,9 +344,17 @@ pub fn study_streak(conn: &Connection) -> rusqlite::Result<i64> {
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
 
-    let mut cursor: String = conn.query_row("SELECT date('now','localtime')", [], |r| r.get(0))?;
+    let today: String = conn.query_row("SELECT date('now','localtime')", [], |r| r.get(0))?;
+    streak_from(conn, &days, &today)
+}
+
+/// 从给定「今天」往前数连击。`today` 由调用方注入，跨月/跨年/断签因此可固定日期测试。
+/// 回退一天走 SQLite 的日历运算（`date(?, '-1 day')`），不是减 86400 秒，DST 与月末都安全。
+fn streak_from(conn: &Connection, days: &HashSet<String>, today: &str) -> rusqlite::Result<i64> {
+    let mut cursor = today.to_string();
     if !days.contains(&cursor) {
-        cursor = conn.query_row("SELECT date('now','localtime','-1 day')", [], |r| r.get(0))?;
+        // 今天还没结束，没学不算断签；从昨天接着数
+        cursor = conn.query_row("SELECT date(?1, '-1 day')", params![today], |r| r.get(0))?;
     }
     let mut streak = 0;
     while days.contains(&cursor) {
@@ -352,6 +362,86 @@ pub fn study_streak(conn: &Connection) -> rusqlite::Result<i64> {
         cursor = conn.query_row("SELECT date(?1, '-1 day')", params![cursor], |r| r.get(0))?;
     }
     Ok(streak)
+}
+
+/// 累计学习天数：不同本地日期的数量。断签只影响连击，不影响这个数；
+/// 只有评分记录被软删（撤分）才会减。日期口径与 `study_streak` 完全一致。
+pub fn total_study_days(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(DISTINCT date(reviewed_at / 1000, 'unixepoch', 'localtime'))
+         FROM review_log WHERE deleted = 0",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// 某一天的复习效率。保持率 = 非「重来」评分占比，用来近似记忆保持情况；
+/// 耗时与间隔变化一并给出，供界面画趋势线。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EfficiencyPoint {
+    pub date: String,
+    pub reviews: i64,
+    /// 0..100
+    pub retention: f64,
+    pub avg_duration_ms: f64,
+    /// 平均间隔增量（天）
+    pub avg_interval_gain: f64,
+}
+
+/// 按本地日期聚合复习效率。`days = 0` 表示全部，否则取含今天在内的最近 N 天。
+pub fn efficiency(conn: &Connection, days: i64) -> rusqlite::Result<Vec<EfficiencyPoint>> {
+    let since = if days > 0 {
+        format!("-{} days", days - 1)
+    } else {
+        String::new()
+    };
+    let sql = if days > 0 {
+        "SELECT date(reviewed_at / 1000, 'unixepoch', 'localtime') AS d,
+                COUNT(*) AS n,
+                SUM(CASE WHEN rating != 'again' THEN 1 ELSE 0 END) AS ok,
+                AVG(duration),
+                AVG(interval_after - interval_before)
+         FROM review_log
+         WHERE deleted = 0
+           AND date(reviewed_at / 1000, 'unixepoch', 'localtime')
+               >= date('now', 'localtime', ?1)
+         GROUP BY d ORDER BY d"
+    } else {
+        "SELECT date(reviewed_at / 1000, 'unixepoch', 'localtime') AS d,
+                COUNT(*) AS n,
+                SUM(CASE WHEN rating != 'again' THEN 1 ELSE 0 END) AS ok,
+                AVG(duration),
+                AVG(interval_after - interval_before)
+         FROM review_log WHERE deleted = 0
+         GROUP BY d ORDER BY d"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = if days > 0 {
+        stmt.query_map(params![since], map_efficiency)?
+    } else {
+        stmt.query_map([], map_efficiency)?
+    };
+    rows.collect()
+}
+
+fn map_efficiency(r: &rusqlite::Row<'_>) -> rusqlite::Result<EfficiencyPoint> {
+    let day: String = r.get(0)?;
+    let n: i64 = r.get(1)?;
+    let ok: i64 = r.get(2)?;
+    let dur: Option<f64> = r.get(3)?;
+    let gain: Option<f64> = r.get(4)?;
+    Ok(EfficiencyPoint {
+        date: day,
+        reviews: n,
+        retention: if n > 0 {
+            (ok as f64 / n as f64) * 100.0
+        } else {
+            0.0
+        },
+        avg_duration_ms: dur.unwrap_or(0.0),
+        avg_interval_gain: gain.unwrap_or(0.0),
+    })
 }
 
 /// 题干预览：老库的 `fields` 值是纯字符串，新库是 doc JSON，两种都要能吃。
@@ -473,6 +563,7 @@ pub fn quota(conn: &Connection, deck_id: Option<&str>) -> rusqlite::Result<Quota
         review_available: count_review_available(conn, prefix.as_ref(), today)?,
         wrong_available: count_wrong(conn, prefix.as_deref())?,
         study_streak: study_streak(conn)?,
+        total_study_days: total_study_days(conn)?,
     })
 }
 
@@ -1226,6 +1317,106 @@ mod tests {
     }
 
     #[test]
+    fn streak_and_total_days_boundaries() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "边界", None).unwrap();
+        let cid = seed_card(&conn, &deck.id, "题", "答");
+        let days = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+
+        // 跨月：1/31 → 2/1 连续
+        assert_eq!(
+            streak_from(&conn, &days(&["2026-01-31", "2026-02-01"]), "2026-02-01").unwrap(),
+            2
+        );
+        // 跨年：12/31 → 1/1 连续
+        assert_eq!(
+            streak_from(&conn, &days(&["2026-12-31", "2027-01-01"]), "2027-01-01").unwrap(),
+            2
+        );
+        // 闰年 2/29 → 3/1
+        assert_eq!(
+            streak_from(&conn, &days(&["2028-02-29", "2028-03-01"]), "2028-03-01").unwrap(),
+            2
+        );
+        // 中间断一天：只剩今天 1 天，前面的不接上
+        assert_eq!(
+            streak_from(&conn, &days(&["2026-01-30", "2026-02-01"]), "2026-02-01").unwrap(),
+            1
+        );
+        // 今天还没学：从昨天接着数，跨年也照常
+        assert_eq!(
+            streak_from(&conn, &days(&["2026-12-30", "2026-12-31"]), "2027-01-01").unwrap(),
+            2
+        );
+        // 昨天也没学：断，归 0
+        assert_eq!(
+            streak_from(&conn, &days(&["2026-12-30"]), "2027-01-01").unwrap(),
+            0
+        );
+
+        // 累计天数只认不同本地日期；断签不影响它，同一天多次也不重复计
+        conn.execute("DELETE FROM review_log", []).unwrap();
+        for d in ["2026-12-30", "2026-12-31", "2026-12-31", "2027-01-02"] {
+            log_on_local_date(&conn, &cid, d);
+        }
+        assert_eq!(total_study_days(&conn).unwrap(), 3);
+
+        // 只有评分被软删（撤分）才减
+        conn.execute(
+            "UPDATE review_log SET deleted = 1
+             WHERE reviewed_at = (SELECT MIN(reviewed_at) FROM review_log)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(total_study_days(&conn).unwrap(), 2);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn efficiency_groups_by_local_day() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "趋势", None).unwrap();
+        let cid = seed_card(&conn, &deck.id, "题", "答");
+
+        // 今天：good + again → 50%；昨天：good + good → 100%
+        let today: String = conn
+            .query_row("SELECT date('now','localtime')", [], |r| r.get(0))
+            .unwrap();
+        let yesterday: String = conn
+            .query_row("SELECT date('now','localtime','-1 day')", [], |r| r.get(0))
+            .unwrap();
+        log_rating_on_local_date(&conn, &cid, &today, "good");
+        log_rating_on_local_date(&conn, &cid, &today, "again");
+        log_rating_on_local_date(&conn, &cid, &yesterday, "good");
+        log_rating_on_local_date(&conn, &cid, &yesterday, "hard");
+
+        let pts = efficiency(&conn, 7).unwrap();
+        assert_eq!(pts.len(), 2, "按本地日期聚合成两天");
+        let t = pts.iter().find(|p| p.date == today).unwrap();
+        assert_eq!(t.reviews, 2);
+        assert!((t.retention - 50.0).abs() < 0.001, "保持率 50%：{}", t.retention);
+        assert!((t.avg_duration_ms - 1200.0).abs() < 0.001);
+        assert!((t.avg_interval_gain - 2.0).abs() < 0.001, "间隔 1→3 增长 2 天");
+        let y = pts.iter().find(|p| p.date == yesterday).unwrap();
+        assert!((y.retention - 100.0).abs() < 0.001, "hard 也算记住：{}", y.retention);
+
+        // 窗口只取最近 N 天；全部（0）不受窗口影响
+        assert_eq!(efficiency(&conn, 1).unwrap().len(), 1);
+        assert_eq!(efficiency(&conn, 0).unwrap().len(), 2);
+
+        // 软删的评分不进趋势
+        conn.execute("UPDATE review_log SET deleted = 1", []).unwrap();
+        assert!(efficiency(&conn, 0).unwrap().is_empty());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn history_filters_by_date_and_card() {
         let (db, dir) = temp_db();
         let conn = db.0.lock().unwrap();
@@ -1252,16 +1443,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn log_for_test(conn: &Connection, card_id: &str, day_offset: i64) {
+    /// 在指定本地日期的中午落一条评分。先按 UTC 解析墙钟时间，再减掉本机
+    /// UTC 偏移得到真实 epoch；中午离日界远，DST 造成的偏移误差不会串日。
+    /// 同时自证：换算回本地日期必须就是目标日期，避免测试本身被时区坑。
+    fn local_noon_ms(conn: &Connection, local_date: &str) -> i64 {
+        let ms: i64 = conn
+            .query_row(
+                "SELECT (CAST(strftime('%s', ?1 || ' 12:00:00', 'utc') AS INTEGER)
+                         - (CAST(strftime('%s','now','localtime') AS INTEGER)
+                            - CAST(strftime('%s','now') AS INTEGER))) * 1000",
+                params![local_date],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let roundtrip: String = conn
+            .query_row(
+                "SELECT date(?1 / 1000, 'unixepoch', 'localtime')",
+                params![ms],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(roundtrip, local_date, "本地日期换算自证失败");
+        ms
+    }
+
+    fn log_on_local_date(conn: &Connection, card_id: &str, local_date: &str) {
+        log_rating_on_local_date(conn, card_id, local_date, "good");
+    }
+
+    fn log_rating_on_local_date(
+        conn: &Connection,
+        card_id: &str,
+        local_date: &str,
+        rating: &str,
+    ) {
         conn.execute(
-            "INSERT INTO review_log (id, card_id, cloze_gid, rating, reviewed_at)
-             VALUES (?1, ?2, -1, 'good', ?3)",
+            "INSERT INTO review_log
+                (id, card_id, cloze_gid, rating, duration, interval_before, interval_after, reviewed_at)
+             VALUES (?1, ?2, -1, ?3, 1200, 1, 3, ?4)",
             params![
                 uuid::Uuid::new_v4().to_string(),
                 card_id,
-                local_midnight_ms(conn, day_offset).unwrap() + 3_600_000,
+                rating,
+                local_noon_ms(conn, local_date)
             ],
         )
         .unwrap();
+    }
+
+    fn log_for_test(conn: &Connection, card_id: &str, day_offset: i64) {
+        let modifier = format!("{day_offset:+} days");
+        let day: String = conn
+            .query_row(
+                "SELECT date('now','localtime',?1)",
+                params![modifier],
+                |r| r.get(0),
+            )
+            .unwrap();
+        log_on_local_date(conn, card_id, &day);
     }
 }

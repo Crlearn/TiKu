@@ -30,6 +30,7 @@ import type {
   CloudConfig,
   CloudFile,
   ExportOptions,
+  ExportPreview,
   ExportProgress,
   NotetypeInfo,
   SyncDir,
@@ -92,6 +93,8 @@ export function BackupModal({
   const [expIncludeAnalysis, setExpIncludeAnalysis] = useState(true);
   /** 导出期间后端逐行/分阶段推来的进度 */
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  /** 开关变动时的即时预览，走后端与真实导出同一套逻辑 */
+  const [exportPreview, setExportPreview] = useState<ExportPreview | null>(null);
   const unlistenProgress = useRef<(() => void) | null>(null);
 
   /** WebDAV 配置与远端列表 */
@@ -447,6 +450,47 @@ export function BackupModal({
     }
   }, [busy, cloudReady, dir, refresh, settings.autoUpload, settings.includeMedia, settings.keep, uploadPath]);
 
+  const buildExportOptions = useCallback(
+    (): ExportOptions => ({
+      deckId: scope === "deck" && deckId ? deckId : null,
+      cardIds: scope === "picked" && pickedIds.length > 0 ? pickedIds : null,
+      types: expTypes,
+      tags: expTags,
+      includeTags: expIncludeTags,
+      includeProgress: expIncludeProgress,
+      richText: expRichText,
+      includeAnalysis: expIncludeAnalysis,
+    }),
+    [
+      scope,
+      deckId,
+      pickedIds,
+      expTypes,
+      expTags,
+      expIncludeTags,
+      expIncludeProgress,
+      expRichText,
+      expIncludeAnalysis,
+    ],
+  );
+
+  // 开关一变就重算预览：让用户关掉「带解析」之前看见会丢什么
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    api
+      .exportPreview(buildExportOptions())
+      .then((p) => {
+        if (alive) setExportPreview(p);
+      })
+      .catch(() => {
+        if (alive) setExportPreview(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open, buildExportOptions]);
+
   const runExport = useCallback(
     async (format: "csv" | "json") => {
       if (!dir || busy) return;
@@ -454,17 +498,7 @@ export function BackupModal({
       setNotice(null);
       setExportProgress({ label: "准备中", done: 0, total: 1 });
       try {
-        const options: ExportOptions = {
-          deckId: scope === "deck" && deckId ? deckId : null,
-          cardIds: scope === "picked" && pickedIds.length > 0 ? pickedIds : null,
-          types: expTypes,
-          tags: expTags,
-          includeTags: expIncludeTags,
-          includeProgress: expIncludeProgress,
-          richText: expRichText,
-          includeAnalysis: expIncludeAnalysis,
-        };
-        const res = await api.exportData(dir, format, options);
+        const res = await api.exportData(dir, format, buildExportOptions());
         setExportProgress({ label: "完成", done: 1, total: 1 });
         setNotice({
           kind: "ok",
@@ -476,19 +510,7 @@ export function BackupModal({
         setBusy("");
       }
     },
-    [
-      busy,
-      deckId,
-      dir,
-      scope,
-      pickedIds,
-      expTypes,
-      expTags,
-      expIncludeTags,
-      expIncludeProgress,
-      expRichText,
-      expIncludeAnalysis,
-    ],
+    [busy, dir, buildExportOptions],
   );
 
   /**
@@ -840,6 +862,59 @@ export function BackupModal({
                 </label>
               </div>
             </div>
+
+            {exportPreview && (
+              <div
+                data-export-preview
+                className="mt-2 rounded-md border border-line/70 bg-black/[0.015] p-2.5"
+              >
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-ink-soft">导出效果预览</span>
+                  {exportPreview.losesAnalysis && (
+                    <span className="text-[10.5px] text-accent">
+                      当前开关会丢掉解析与公式源码
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <p className="mb-1 text-[10px] text-ink-faint">完整</p>
+                    <div className="space-y-1">
+                      {exportPreview.rows.map((r) => (
+                        <div
+                          key={r.label}
+                          className="rounded bg-white/60 px-1.5 py-1 text-[10.5px] leading-snug text-ink-soft"
+                        >
+                          <span className="mr-1 text-ink-faint">{r.label}</span>
+                          {r.full || <span className="italic">（空）</span>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <p className="mb-1 text-[10px] text-ink-faint">导出后</p>
+                    <div className="space-y-1">
+                      {exportPreview.rows.map((r) => (
+                        <div
+                          key={r.label}
+                          className={
+                            r.full !== r.exported
+                              ? "rounded border border-accent/40 bg-accent/[0.04] px-1.5 py-1 text-[10.5px] leading-snug text-ink-soft"
+                              : "rounded bg-white/60 px-1.5 py-1 text-[10.5px] leading-snug text-ink-soft"
+                          }
+                        >
+                          <span className="mr-1 text-ink-faint">{r.label}</span>
+                          {r.exported || <span className="italic text-ink-faint">（不会导出）</span>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                <p className="mt-1.5 text-[10px] leading-relaxed text-ink-faint">
+                  预览用示例卡生成，与真实导出走同一套剥离逻辑；标红的字段表示会被改写。
+                </p>
+              </div>
+            )}
 
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button

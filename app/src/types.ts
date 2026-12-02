@@ -73,8 +73,10 @@ export interface ReviewQuota {
   review_available: number;
   /** 卡组子树内 wrong_count > 0 的复习单元数 */
   wrong_available: number;
-  /** 连续打卡天数（含今天；今天没学时按昨天算） */
+  /** 连续打卡天数（含今天；今天没学时按昨天算，中间断签归 0） */
   study_streak: number;
+  /** 累计学习天数：有评分的不同本地日期数，只增不减 */
+  total_study_days: number;
 }
 
 /** 复习队列里的一个复习单元 */
@@ -249,11 +251,34 @@ export interface ReviewLogEntry {
   reviewed_at: number;
 }
 
+/** 某一天的复习效率（按本地日期聚合） */
+export interface EfficiencyPoint {
+  date: string;
+  reviews: number;
+  /** 0..100，非「重来」评分占比 */
+  retention: number;
+  avgDurationMs: number;
+  avgIntervalGain: number;
+}
+
 /** 后端导出进度事件 */
 export interface ExportProgress {
   label: string;
   done: number;
   total: number;
+}
+
+/** 导出预览的一行：完整版 vs 当前开关导出版 */
+export interface PreviewRow {
+  label: string;
+  full: string;
+  exported: string;
+}
+
+/** 导出开关的即时预览（后端用与真实导出相同的逻辑生成） */
+export interface ExportPreview {
+  rows: PreviewRow[];
+  losesAnalysis: boolean;
 }
 
 /** WebDAV 云同步配置。密码用应用密码，不是登录密码 */

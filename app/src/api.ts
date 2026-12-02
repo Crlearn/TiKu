@@ -12,7 +12,9 @@ import type {
   DeckLimits,
   DeckStats,
   ExportOptions,
+  ExportPreview,
   ExportResult,
+  EfficiencyPoint,
   GcResult,
   GradeOutcome,
   GradePreview,
@@ -119,6 +121,9 @@ export const api = {
   /** 历史复习记录；days = 0 表示全部，最多返回 limit 条 */
   reviewLog: (days: number, limit = 500, cardId: string | null = null) =>
     invoke<ReviewLogEntry[]>("review_history", { cardId, days, limit }),
+  /** 按本地日期聚合的复习效率，days = 0 表示全部 */
+  reviewEfficiency: (days: number) =>
+    invoke<EfficiencyPoint[]>("review_efficiency", { days }),
   /** 某卡组的限额生效值与来源（自己设的 / 继承自上级 / 全局默认） */
   deckLimits: (deckId: string) => invoke<DeckLimits>("deck_limits", { deckId }),
   /** 写限额；传 null 表示清空 = 跟随上级 */
@@ -156,6 +161,9 @@ export const api = {
   /** 导出到 `<dir>/导出/tiku-<时间戳>.<csv|json>`，范围与列由五个开关决定 */
   exportData: (dir: string, format: "csv" | "json", options: ExportOptions) =>
     invoke<ExportResult>("export_data", { dir, format, options }),
+  /** 导出开关的即时预览，不落盘 */
+  exportPreview: (options: ExportOptions) =>
+    invoke<ExportPreview>("export_preview", { options }),
   /** 用一份备份文件夹覆盖当前库；会先自动备份当前库 */
   restoreBackup: (path: string) => invoke<RestoreResult>("restore_backup", { path }),
   /** 在文件管理器里打开目录/文件 */

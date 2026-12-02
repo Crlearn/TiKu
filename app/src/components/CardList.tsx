@@ -339,7 +339,9 @@ export function CardList({
           <span className="text-line">·</span>
           <span>今日复习 <b className="font-medium tabular-nums text-ink-mid">{quota.review_done}</b></span>
           <span className="text-line">·</span>
-          <span>连续打卡 <b className="font-medium tabular-nums text-accent">{quota.study_streak}</b> 天</span>
+          <span title="断签后从 0 重新计算">连续打卡 <b className="font-medium tabular-nums text-accent">{quota.study_streak}</b> 天</span>
+          <span className="text-line">·</span>
+          <span title="所有有学习记录的日子，不受断签影响">累计学习 <b className="font-medium tabular-nums text-ink-mid">{quota.total_study_days}</b> 天</span>
         </div>
       )}
 

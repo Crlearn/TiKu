@@ -236,6 +236,16 @@ pub fn review_history(
     review::history(&conn, card_id.as_deref(), days, limit).map_err(|e| e.to_string())
 }
 
+/// 按本地日期聚合的复习效率，供趋势图使用。
+#[tauri::command]
+pub fn review_efficiency(
+    db: State<Db>,
+    days: i64,
+) -> Result<Vec<review::EfficiencyPoint>, String> {
+    let conn = lock(&db)?;
+    review::efficiency(&conn, days).map_err(|e| e.to_string())
+}
+
 /// 限额的生效值与来历。界面要显示「当前生效 20 · 继承自「资料分析」」，
 /// 只给数字的话用户分不清是自己设的还是上级压下来的。
 #[derive(serde::Serialize)]
@@ -448,6 +458,14 @@ pub fn read_media(id: String) -> Result<tauri::ipc::Response, String> {
 pub fn media_gc(db: State<Db>, apply: bool) -> Result<crate::media::GcResult, String> {
     let conn = lock(&db)?;
     crate::media::collect_garbage(&conn, &crate::media::media_dir(), apply)
+}
+
+/// 导出开关的即时预览：不落盘，纯给界面看剥离效果。
+#[tauri::command]
+pub fn export_preview(
+    options: crate::backup::ExportOptions,
+) -> crate::backup::ExportPreview {
+    crate::backup::export_preview(&options)
 }
 
 // ---------------- 数据出口：备份与导出 ----------------

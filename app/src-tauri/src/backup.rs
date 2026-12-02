@@ -527,6 +527,69 @@ fn cell_text(c: &db::CardSummary, name: &str, opt: &ExportOptions) -> String {
     s
 }
 
+/// 一个字段的预览：完整版 vs 按当前开关导出版。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewRow {
+    pub label: String,
+    pub full: String,
+    pub exported: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPreview {
+    pub rows: Vec<PreviewRow>,
+    /// 当前开关是否会丢解析内容，前端据此给「带解析」开关加警示
+    pub loses_analysis: bool,
+}
+
+/// 导出预览。用一段固定的示例卡走**和真实导出完全相同**的 `cell_text`，
+/// 给出「完整」与「当前开关导出后」两栏，让用户关掉「带解析」之前就能
+/// 看见会丢什么，而不是导出完才发现解析没了。
+pub fn export_preview(opt: &ExportOptions) -> ExportPreview {
+    let sample = db::CardSummary {
+        id: "preview".to_string(),
+        deck_id: String::new(),
+        notetype_id: String::new(),
+        notetype_name: "问答".to_string(),
+        notetype_type: "qa".to_string(),
+        fields: json!({
+            "问题": "已知 $s = vt$，求时间 $t$。",
+            "答案": "由 $t = \\frac{s}{v}$ 可得，{{c1::匀速直线运动::提示：v 恒定}}中 $v$ 为常数。",
+            "解析": "把 $s = vt$ 两边同除以 $v$，注意 $v \\neq 0$。",
+            "备注": "易错点：单位先统一成 m/s。",
+        }),
+        tags: Vec::new(),
+        sort_key: String::new(),
+        created_at: 0,
+        updated_at: 0,
+        due: None,
+        state: None,
+        config: json!({}),
+    };
+
+    let mut full = opt.clone();
+    full.rich_text = true;
+    full.include_analysis = true;
+    full.choice_order = "keep".to_string();
+
+    let labels = ["问题", "答案", "解析", "备注"];
+    let rows = labels
+        .iter()
+        .map(|name| PreviewRow {
+            label: (*name).to_string(),
+            full: cell_text(&sample, name, &full),
+            exported: cell_text(&sample, name, opt),
+        })
+        .collect::<Vec<_>>();
+    let loses_analysis = !opt.include_analysis || !opt.rich_text;
+    ExportPreview {
+        rows,
+        loses_analysis,
+    }
+}
+
 /// 按字段定义顺序取「正面 / 背面」两段文本。
 ///
 /// 正面 = 第一个字段（问题 / 题干 / 正面 / 内容），背面 = 其余字段按顺序拼起来。
@@ -1677,5 +1740,38 @@ mod tests {
         drop(conn);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_preview_matches_real_export() {
+        let full = export_preview(&ExportOptions::default());
+        assert!(!full.loses_analysis);
+        let answer = full.rows.iter().find(|r| r.label == "答案").unwrap();
+        assert_eq!(answer.full, answer.exported);
+        assert!(answer.full.contains("提示：v 恒定"));
+        assert!(answer.full.contains("\\frac"));
+
+        let lean = export_preview(&ExportOptions {
+            include_analysis: false,
+            ..Default::default()
+        });
+        assert!(lean.loses_analysis);
+        let answer = lean.rows.iter().find(|r| r.label == "答案").unwrap();
+        assert!(answer.full.contains("提示：v 恒定"));
+        assert!(!answer.exported.contains("提示：v 恒定"));
+        assert!(!answer.exported.contains("\\frac"));
+        assert!(answer.exported.contains("{{c1::匀速直线运动}}"));
+        let analysis = lean.rows.iter().find(|r| r.label == "解析").unwrap();
+        assert_eq!(analysis.exported, "");
+        assert!(analysis.full.contains("两边同除以"));
+        let note = lean.rows.iter().find(|r| r.label == "备注").unwrap();
+        assert_eq!(note.exported, "");
+
+        // 纯文本档也视为会丢源码，前端据此提示
+        let plain = export_preview(&ExportOptions {
+            rich_text: false,
+            ..Default::default()
+        });
+        assert!(plain.loses_analysis);
     }
 }
