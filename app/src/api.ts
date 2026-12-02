@@ -6,6 +6,7 @@ import type {
   CardSummary,
   CloudConfig,
   CloudFile,
+  CloudLatest,
   ConsolidateItem,
   ConsolidateSettings,
   DeckNode,
@@ -133,6 +134,12 @@ export const api = {
     invoke<QueueItem[]>("review_queue", { deckId, mode }),
   /** 右键「立即练习」：无视限额与到期日 */
   practiceQueue: (cardId: string) => invoke<QueueItem[]>("practice_queue", { cardId }),
+  /** 随机测验：从若干卡组（各含子组）的并集随机抽 N 张卡，空数组 = 全库 */
+  quizQueue: (deckIds: string[] | null, count: number) =>
+    invoke<QueueItem[]>("quiz_queue", { deckIds, count }),
+  /** 测验面板池子计数：所选卡组里未删卡片总数 */
+  quizPoolCount: (deckIds: string[] | null) =>
+    invoke<number>("quiz_pool_count", { deckIds }),
   reviewPreview: (cardId: string, clozeGid = -1) =>
     invoke<GradePreview>("review_preview", { cardId, clozeGid }),
   gradeReview: (cardId: string, clozeGid: number, rating: Rating, durationMs: number) =>
@@ -148,6 +155,13 @@ export const api = {
   consolidateSettings: () => invoke<ConsolidateSettings>("consolidate_settings"),
   listWrongCards: (deckId?: string | null) =>
     invoke<WrongCard[]>("list_wrong_cards", { deckId: deckId ?? null }),
+
+  /**
+   * WPS 复制公式时，浏览器只能看到截图和压扁的纯文本；真实 OMML 在
+   * `Kingsoft WPS 9.0 Format` / `Embed Source` 私有格式里，由 Rust 读回来。
+   * 返回含 `<m:oMath>` 的 XML；当前剪贴板不是 WPS 公式时为 null。
+   */
+  readWpsClipboardMath: () => invoke<string | null>("read_wps_clipboard_math"),
 
   // ---- 数据出口 ----
   /** 默认备份目录（`<data>/backups`） */
@@ -181,6 +195,8 @@ export const api = {
     invoke<string>("cloud_download", { config, name, destDir }),
   cloudDelete: (config: CloudConfig, name: string) =>
     invoke<void>("cloud_delete", { config, name }),
+  /** 云端最新备份 vs 本地库的时间对比；没配置云通道时 provider 为 null */
+  cloudLatest: () => invoke<CloudLatest>("cloud_latest"),
 
   // ---- 云同步（百度网盘） ----
   //

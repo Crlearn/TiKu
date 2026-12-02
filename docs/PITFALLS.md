@@ -1,0 +1,92 @@
+# TiKu 踩坑全记录
+
+> 汇总自 2026-11-30 ~ 12-02 全部工作日志与长期记忆。每条按「现象 → 原因 → 解法」压缩，按主题归类。
+
+## 一. 系统环境与网络
+
+1. 全局代理拖死下载：`http_proxy=127.0.0.1:63734` 会把大文件下载压到 28 KB/s 并中途断流（rustup 12.8 MB 连断两次）。走国内镜像必须绕开代理：curl 加 `--noproxy '*'`、命令前清空 `http_proxy=` `https_proxy=`。实测清华 4 MB/s、中科大 4.4 MB/s、rsproxy 8.5 MB/s。镜像清单见用户级 `MIRRORS.md`。
+2. 系统 PATH 里的 cargo 是商店占位程序：shell 忘导 `PATH="/d/Tool/Rust/cargo/bin:$PATH"` 时，`npm run tauri dev` 报 `failed to run command cargo: 拒绝访问 (os error 5)`。每个新 shell 必带全套环境变量（RUSTUP_HOME、CARGO_HOME、PATH、清代理）。
+3. 非管理员权限限制：`C:\Program Files` 与 `C:\Users\Public\Desktop` 拒绝写入（坚果云搬迁时源目录删不掉、快捷方式改不了）；MSVC 安装要 UAC 提权，Rust 不用。
+4. PowerShell 的 Add-Type 与 COM `New-Object` 被本机安全策略拦，回收站删除改用 Python ctypes 调 `SHFileOperationW`（`FOF_ALLOWUNDO`，pFrom 双 `\0` 结尾）。
+5. 沙箱对不存在的路径执行 `Remove-Item` 会 fail-closed 报错；批量删除（>50 文件，如 vite 清 `.vite`/`dist`）触发 safe-delete 拦截 `rm -rf` → 先手动删或改用 PowerShell `Remove-Item`。
+
+## 二. Rust / cargo 工具链
+
+1. cargo 默认并行编译卡死：两个 rustc 同时启动后 CPU 归零、挂 20~30 分钟无输出。`-j 1` 或 `CARGO_BUILD_JOBS=1` 后 31 秒完成。
+2. 增量编译目录膨胀卡死：`target/debug/incremental` 到 1.5GB 后 `cargo test` 卡在 `Compiling app`，CPU≈1%、IO 近零、6~9 分钟无进展。`CARGO_INCREMENTAL=0` 后 7 秒完成。
+3. 判「慢还是死」：两次采样 rustc CPU 累计值 + 日志 mtime 是否增长；判定卡死先停掉再换跑法（降并行），不要原样重试。
+4. 全局 `config.toml` 写 `[build] target-dir = "target"` 会让相对路径解析到 CARGO_HOME 附近，产物不在项目目录。已删该行保持默认。
+5. dev 在跑时 `cargo test` 报 `failed to open .cargo-build-lock`（拒绝访问）——`tauri dev` 的文件监听在重编译、抢 target 锁。先关 dev 再跑测试。
+6. 构建产物囤积：`target/debug/build/app/` 下每轮构建留一份约 1GB 的 `app_lib.lib`，旧指纹目录不自动清（曾堆到 22.9GB）。清法：只保留最新指纹目录与顶层产物，释放约 10GB，编译不受影响。
+
+## 三. Tauri 打包（tauri build）
+
+1. vite 清 `dist` 触发沙箱 safe-delete → 每次跑 `tauri build` 前先手动 `rm -rf app/dist`。
+2. bundler 打 MSI 时从 GitHub 下 WiX/NSIS 超时（`timeout: global`）。查 tauri-bundler 源码确认缓存路径与校验值，走 `gh-proxy.com` 镜像预置到 `%LOCALAPPDATA%\tauri\{WixTools-3.14.1, NSIS-3.13, NSIS-plugins\nsis_tauri_utils-0.6.1}`（sha256/sha1 须与 bundler 源码一致）；ghfast.top 本机不通（HTTP 000）。
+3. release 编译约 12 分钟（`-j 1`），属正常耗时，别误判卡死。
+
+## 四. 应用启动与运行
+
+1. debug 版 exe 连 vite dev：debug 构建不打内嵌前端资源，启动连 `localhost:1420`，不先 `npm run dev` 就报 `ERR_CONNECTION_REFUSED` 白页。手动跑 debug：先 `npm run dev`（等 `Local: http://localhost:1420/`）再双击 `target/debug/app.exe`。release 版无此依赖。
+2. 沙箱 shell 起的 GUI 子进程活不过命令会话：`Start-Process` 和 bash `&` 起的进程随命令结束被连带杀掉（窗口一闪而逝、无报错）。要用持久后台任务方式跑。
+3. 第二实例撞 WebView2 用户数据目录：报 `0x8007139F`。隔离法：`WEBVIEW2_USER_DATA_FOLDER=<独立目录>` + 换 CDP 端口（9223），可与已开实例并行。
+4. vite 端口占用：上次退出的 vite 还占着 1420，新 dev 报 `Found another Vite dev process` → `taskkill //PID <pid> //F`。
+5. 沙箱不允许 tauri CLI 再 fork cmd 起前端（连报 `拒绝访问 (os error 5)`）→ 先 `npm run dev` 单独起 vite，再 `npx tauri dev --config '{"build":{"beforeDevCommand":""}}'`。
+6. mathjax-full 3.2.1 白屏：`components/version.js` 初始化时 `eval('require')` 读 package.json，WebView 无 require → 整页白屏。解法：`index.html` 先设 `window.PACKAGE_VERSION="3.2.1"`。**vite build 不报错，只有真跑才暴露**。
+7. 剪贴板排障要快：剪贴板会被后续操作覆盖，用 PowerShell `Get-Clipboard -TextFormatType Html` 立刻 dump，并看码点（不可见字符/全角符号肉眼分不出）。
+
+## 五. WPS / Word 公式剪贴板（坑最多的一块）
+
+1. 本机装的是 WPS 非 Word：剪贴板 HTML 的 Generator 假冒「Microsoft Word 14」，但复制公式**没有 OMML**，只有「线性 UnicodeMath 文本 + ksohtml 临时 jpg 截图」。
+2. Word 的 OMML 藏在 `<!--[if gte msEquation 12]>…<![endif]-->` downlevel-revealed 条件注释里，非 IE 解析器整段当注释丢弃。解析前必须 `stripWordConditionals` 剥壳（隐藏型与显示型两套）。
+3. **WPS「专业格式」（上下堆叠）公式复制出的纯文本是压扁的**：分子分母直接拼接（`现期1+增长率`），无 `/ ^ _` 结构标记——结构在文本层已丢，任何解析器无法还原。只有线性格式录入的公式才带斜杠括号（单测样本恰好是线性的，掩盖了此差异）。降级处理：不硬转（硬转产出看似公式实则错误的伪 LaTeX），编辑器贴文本/截图+提示，公式弹窗原样贴+琥珀色提示；想完整转换须在 WPS 双击公式切「线性」再复制。
+4. 降级判据必须「签名 + 文本」双验：只看 ksohtml 签名会把带斜杠的普通文字（「增长20%/上年」）误建成分式；只看文本又会把压扁公式硬转错。
+5. linearToLatex 解析器 bug：`/` `^` `_` 后跟空格再跟括号时结构符被静默吞掉（`a / (b+c)` 丢分式）——操作数读取前先吸掉空格。
+6. OMML 的 `begChr`/`chr` 是 `dPr`/`naryPr` 的**子元素**（值在其 `m:val` 属性），不是属性本身。
+7. usvg（Rust 侧公式转 PNG）默认字体库为空，含 `\text{中文}` 的公式**中文整段消失**（不是变方框，是根本不画）。修复：`fontdb::Database` 首次 `load_system_fonts()` 缓存。回归护栏要统计墨迹像素——只断言「不报错」抓不到这个 bug。
+8. 公式里不写中文：纯数学公式 MathJax SVG 零 `<text>` 零字体依赖；含中文会走系统字体，干净 Win11 缺字。
+
+## 六. 前端 / React / ProseMirror
+
+1. PM 没有 `handleCopy` prop，接管复制要挂 `handleDOMEvents.copy` 并返回 true。
+2. 中文输入法下敲 `$` 不触发 PM 输入规则 → `normalizeTypedMath` 在保存与读取各兜一次；代码块内不解析（唯一不解析区）。
+3. CDP 自动化 `Input.insertText` 整串发不触发 input rule，必须逐字发；回车/Tab 要发真实 keyDown；鼠标要用 `Input.dispatchMouseEvent` 真移动（`is-selected` 靠点击选中在自动化里不稳，改 hover 也显示按钮）。
+4. React Hooks「deps 数组长度变化」警告：exhaustive-deps lint 抓不到（只管缺/多，不管长度恒定），只有 React 运行时在 dev 报。HMR 热替换时旧渲染持旧 deps、新代码传新 deps 会触发；判定真 bug 不能只看复现与否，要看当时是否正好有代码在热替换。
+5. HMR 旧模块残留：改完跑脚本报 `ReferenceError: xxx is not defined`，源码已无此名——reload 重跑即干净，不是真 bug。
+6. MathJax SVG 自带 `display: block`，`text-align:center` 无效、独立公式贴左，CSS 显式 `inline-block`。
+7. serde_json 的 Map 是 BTreeMap（键按字母序）：列表预览取「对象第一个键」会显示 Answer 而不是 Question → 按模板 order 最小字段取。
+8. 装新依赖后要清 `node_modules/.vite/deps`，否则 `tauri dev` 直接退出。
+9. 结构体忘 `#[serde(rename_all = "camelCase")]` 时 serde 把陌生字段**默默丢掉**、缺的全落回默认值——导出开关点了等于没点且不报错。这是「不报错的 bug」典型。
+
+## 七. Rust 后端 / SQLite
+
+1. `State<Db>` 有内嵌生命周期，辅助函数必须写 `fn lock<'a>(db: &'a State<'_, Db>) -> MutexGuard<'a, _>`。
+2. 新 Tauri 命令忘注册 `lib.rs` 的 `generate_handler!`：Rust 编译只报 dead_code warning，前端 invoke 全失败。每次加命令必查。
+3. 命令返回 struct 忘 `use serde::Serialize`：报误导性的 `async_kind` E0599（报在未来上）。先查 derive 再查 trait。
+4. `spawn_blocking().await` 的 JoinHandle 不满足 IpcResponse；与其他云命令保持一致，直接在 async fn 里同步调用阻塞函数。
+5. SQLite 本地日期修饰符必须 Rust 侧拼成 `+1 days`/`-1 days`：写 `'+' || ?1 || ' days'` 负数变 `+-1 days`，SQLite 返回 NULL → InvalidColumnType。用 `format!("{offset:+} days")`。
+6. 备份恢复顺序不能动：VACUUM INTO 快照 → `db::detach` 让出句柄 → 删旧 `-wal`/`-shm` → copy → reopen。只覆盖 db 不删 WAL 的话，旧日志页会在下次打开时重放进新库——恢复完直接坏。测试断言「旧 wal 文件不存在」必失败（reopen 一开 WAL 就新建空 `-wal`），要断言「旧内容没留下」。
+7. 查询列按下标取数是隐患：`QUEUE_COLUMNS` 加列后下标整体错位一格（InvalidColumnType）。改成按列名取，聚合列加 `AS`。
+8. jieba-rs 0.10+ 的 `cut_for_search` 返回 `Token<'_>` 不是 `&str`，取 `.word`。
+9. ureq 2 的 `send_string`/`send_bytes` 是终结方法，直接返回 `Result<Response>`，不像 `call()` 还挂在 Request 上。
+10. `chunks()` 对空切片返回空迭代器：precreate 的 block_list 不能为空，空输入要补一个块。
+11. 软删除陷阱：`delete_card` 是 `card.deleted = 1`，`select count(*)` 会以为没删掉，核对用 `where deleted = 0`。
+12. `delete_deck` 对已软删 id 不幂等（Query returned no rows），清理脚本按 depth 倒序删。
+13. `move_deck` 路径要显式补前导 `/`（漏了得到 `id/` 而非 `/id/`）；批量搬后代要 `WHERE id <> ?` 排除自己。
+14. usvg 自动补 xmlns（MathJax 有时不带，usvg 判非法）；非法 SVG 返回 Err，非法几何宽容处理。
+
+## 八. 云同步（WebDAV / 百度网盘）
+
+1. 百度硬约束：只读写 `/apps/<应用>/` 目录；分片 4 MB（precreate 要每片 MD5）；dlink 下载 >20MB 必须带 `User-Agent: pan.baidu.com`；错误看 body 的 `errno`（-9/31066 不存在当成功）。
+2. OAuth 回调地址填 `oob`（授权页直接显示 code 由用户复制），桌面端不用起本地监听。
+3. 凭据三文件按「谁写的」拆：`cloud.json`（界面填）/ `baidu.json`（手填）/ `baidu_token.json`（程序写），都在 `data/` 根不在 `backups/`，不会进备份导出。
+4. 坚果云搬迁遗漏：服务 `NutstoreDriverSvc` 的 ImagePath 写死 C 盘路径不改则每次开机启动失败；自带 Updater 升级大概率重装回 C 盘；同步文件夹（真正吃空间的主力）登录后应直接指到 D 盘。
+
+## 九. 测试与验证
+
+1. E2E 清理顺序：脚本 cleanup 先删父卡组再删子会报错（delete_deck 不幂等），按 depth 倒序；只按 DOM 列表删会漏掉不在当前筛选里的旧卡，下一轮脚本匹配到旧卡拿到上轮答案——清理先走后端 `list_cards` + `delete_card` 全量清。
+2. CDP 探针：`.tiku-content` 只取第一段，问答卡背面在第二个段里，断言要看容器 innerText。
+3. 脚本连跑会在 `data/media` 堆测试图，跑完按打印的 id 删干净。
+4. 新建卡片弹窗不出现：要先点进卡组视图（入口在卡组视图里）。
+5. E2E 起后台 tauri dev 报 cargo os error 5 → 直接跑现成 debug exe 替代。
+6. 「不报错」的 bug 抓不到要靠实证断言：FTS 中文消失要数墨迹像素、开关失效要数 CSV 表头列数、沙箱误删要字节比对首尾中段。

@@ -298,6 +298,18 @@ export interface CloudFile {
   modified: string;
 }
 
+/** 云端最新备份 vs 本地库的时间对比（启动检查「别的机器传过新的没有」） */
+export interface CloudLatest {
+  provider: "webdav" | "baidu" | null;
+  latestName: string | null;
+  latestBytes: number | null;
+  latestModified: string | null;
+  latestMs: number | null;
+  localMs: number | null;
+  newer: boolean;
+  error: string | null;
+}
+
 /** 上传结果：传上去的那份 + 顺手清掉的旧备份 */
 export interface UploadResult {
   file: CloudFile;

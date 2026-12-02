@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Copy, Eye, FolderPlus, Gauge, Hash, Pencil, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Copy, Eye, FolderPlus, Gauge, Hash, Pencil, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { api } from "./api";
 import type {
   CardSummary,
+  CloudLatest,
   ConsolidateSettings,
   DeckNode,
   DeckStats,
@@ -104,12 +105,19 @@ export default function App() {
   /** 主视图：普通卡片列表 / 错题集 */
   const [view, setView] = useState<"deck" | "wrong">("deck");
   const [wrongCards, setWrongCards] = useState<WrongCard[]>([]);
-  /** 非 null 表示正在复习；stage 区分阶段一正常复习与阶段二错题巩固 */
+  /** 非 null 表示正在复习；stage 区分阶段一正常复习与阶段二错题巩固；quiz 非空表示随机测验 */
   const [session, setSession] = useState<{
     mode: QueueMode;
     cardId: string | null;
     stage: "review" | "consolidate";
+    quiz?: number;
+    /** 测验的卡组范围（各含子组），null = 全库；可与当前所选卡组不同 */
+    quizDecks?: string[] | null;
   } | null>(null);
+
+  /** 云端是否有比本地新的备份（启动时查一次，多设备场景提示拉取） */
+  const [cloud, setCloud] = useState<CloudLatest | null>(null);
+  const [cloudDismissed, setCloudDismissed] = useState(false);
 
   const refreshQuota = useCallback(async (deckId: string | null) => {
     try {
@@ -147,6 +155,47 @@ export default function App() {
       setLoading(false);
     }
   }, []);
+
+  /** 随机测验：从勾选的卡组（各含子组）并集里随机抽 n 张，评分照常推进调度；deckIds 空 = 全库 */
+  function handleStartQuiz(n: number, deckIds: string[] | null) {
+    setSession({ mode: "mixed", cardId: null, stage: "review", quiz: n, quizDecks: deckIds });
+  }
+
+  /** 拉取云端最新备份并恢复：先下载到备份目录，再走既有恢复流程（自动留「恢复前」快照） */
+  function handleRestoreCloudLatest() {
+    if (!cloud?.latestName || !cloud.provider) return;
+    const name = cloud.latestName;
+    const provider = cloud.provider;
+    setDialog({
+      title: "恢复云端最新备份？",
+      description: `将用「${name}」覆盖当前库，覆盖前会自动存一份「恢复前」快照，恢复错了还能换回来。`,
+      confirmText: "恢复",
+      danger: true,
+      onConfirm: async () => {
+        const dest = await api.defaultBackupDir();
+        let path: string;
+        if (provider === "baidu") {
+          path = await api.baiduDownload(name, dest);
+        } else {
+          const cfg = await api.cloudConfig();
+          if (!cfg) throw new Error("WebDAV 未配置，无法下载");
+          path = await api.cloudDownload(cfg, name, dest);
+        }
+        await api.restoreBackup(path);
+        setSelected(null);
+        setQuery("");
+        setResults(null);
+        setTokens([]);
+        setSearchDegraded(false);
+        setPicked(new Set());
+        setViewCard(null);
+        setView("deck");
+        setCloud(null);
+        setHint("已恢复云端最新备份，覆盖前的旧库已自动留存");
+        await reloadAll();
+      },
+    });
+  }
 
   /** 搜索走序号防竞态：慢的旧请求回来时直接丢弃。 */
   const runSearch = useCallback(
@@ -250,6 +299,22 @@ export default function App() {
     })();
   }, [reloadAll]);
 
+  // 云端最新备份检查：只提示不自动恢复，覆盖本地库永远要用户点确认
+  useEffect(() => {
+    let alive = true;
+    api
+      .cloudLatest()
+      .then((v) => {
+        if (alive) setCloud(v);
+      })
+      .catch(() => {
+        // 没配云通道或网络不通就当没有这回事，不打扰
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   useEffect(() => {
     if (!hint) return;
     const t = setTimeout(() => setHint(null), 2400);
@@ -336,6 +401,34 @@ export default function App() {
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  /**
+   * 侧栏统计行：三个数字都能点。
+   * 总数跳「全部卡片」，待新学 / 待复习直接开一轮对应模式的学习。
+   */
+  function handleStatClick(kind: "all" | "new" | "due") {
+    setNavOpen(false);
+    if (kind === "all") {
+      handleSelect(null);
+      return;
+    }
+    setSession({ mode: kind === "new" ? "new" : "review", cardId: null, stage: "review" });
+  }
+
+  /** 重命名卡组：右键菜单与双击共用同一个弹窗 */
+  function openRenameDeck(deck: DeckNode) {
+    setDialog({
+      title: "重命名卡组",
+      input: { value: deck.name },
+      confirmText: "保存",
+      onConfirm: async (name) => {
+        if (name === deck.name) return;
+        await api.renameDeck(deck.id, name);
+        await refreshMeta();
+        setHint("已重命名");
+      },
+    });
   }
 
   /** 退出复习后把列表、限额、统计都刷新一遍 */
@@ -448,18 +541,7 @@ export default function App() {
       {
         label: "重命名",
         icon: <Pencil size={14} strokeWidth={1.7} />,
-        onSelect: () =>
-          setDialog({
-            title: "重命名卡组",
-            input: { value: deck.name },
-            confirmText: "保存",
-            onConfirm: async (name) => {
-              if (name === deck.name) return;
-              await api.renameDeck(deck.id, name);
-              await refreshMeta();
-              setHint("已重命名");
-            },
-          }),
+        onSelect: () => openRenameDeck(deck),
       },
       { label: "", separator: true, onSelect: () => {} },
       {
@@ -827,6 +909,8 @@ export default function App() {
         deckName={deckName}
         mode={session.mode}
         practiceCardId={session.cardId}
+        quizCount={session.stage === "review" ? (session.quiz ?? null) : null}
+        quizDeckIds={session.stage === "review" ? (session.quizDecks ?? null) : null}
         autoConsolidate={consolidateCfg.auto_enter}
         onConsolidate={() =>
           setSession((s) => (s ? { ...s, stage: "consolidate" } : s))
@@ -856,6 +940,8 @@ export default function App() {
         activeTag={filterTag}
         onSelect={handleSelect}
         onSelectWrong={handleSelectWrong}
+        onStatClick={handleStatClick}
+        onDeckRename={openRenameDeck}
         onSelectTag={handleSelectTag}
         onTagContext={(e, tag) => setMenu({ kind: "tag", x: e.clientX, y: e.clientY, tag })}
         onToggleCollapse={handleToggleCollapse}
@@ -870,52 +956,78 @@ export default function App() {
         onClose={() => setNavOpen(false)}
       />
 
-      <CardList
-        cards={view === "wrong" ? wrongCards : (results ?? cards)}
-        deckName={deckName}
-        notetypes={notetypes}
-        loading={loading}
-        onNewCard={openNewCard}
-        onOpenNav={() => setNavOpen(true)}
-        onCardContext={(e, card) =>
-          setMenu({ kind: "card", x: e.clientX, y: e.clientY, card })
-        }
-        onCardOpen={setViewCard}
-        onBlankContext={(e) =>
-          setMenu({ kind: "blank", x: e.clientX, y: e.clientY })
-        }
-        query={query}
-        onQueryChange={setQuery}
-        tokens={tokens}
-        searchDegraded={searchDegraded}
-        history={history}
-        onPickHistory={(q) => setQuery(q)}
-        onRemoveHistory={(q) => setHistory((h) => removeHistory(h, q))}
-        onClearHistory={() => setHistory(clearHistory())}
-        filterTag={filterTag}
-        filterType={filterType}
-        onFilterTag={setFilterTag}
-        onFilterType={setFilterType}
-        tags={tags}
-        searching={searching}
-        quota={quota}
-        onStartReview={() => setSession({ mode: "mixed", cardId: null, stage: "review" })}
-        variant={view}
-        wrongCounts={wrongMap}
-        wrongTotal={quota?.wrong_available ?? 0}
-        onStartConsolidate={() =>
-          setSession({ mode: "mixed", cardId: null, stage: "consolidate" })
-        }
-        reorderable={
-          view === "deck" && !!selected && !query.trim() && !loading && picked.size === 0
-        }
-        onReorder={handleReorder}
-        activeId={activeId}
-        selected={picked}
-        onToggleSelect={handleToggleSelect}
-        onClearSelection={clearPicked}
-        onBatchAction={batchAction}
-      />
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {cloud?.newer && !cloudDismissed && (
+          <div className="flex items-center gap-3 border-b border-[#e6d9c8] bg-[#fbf7f1] px-4 py-2 min-[900px]:px-6">
+            <p className="min-w-0 flex-1 truncate text-[12px] text-[#8a6b4f]">
+              云端有更新的备份（{cloud.latestModified} ·{" "}
+              {cloud.provider === "baidu" ? "百度网盘" : "WebDAV"}），可能来自另一台机器。
+            </p>
+            <button
+              onClick={() => void handleRestoreCloudLatest()}
+              className="shrink-0 rounded-md bg-[#8a6b4f] px-2.5 py-1 text-[11.5px] text-white transition hover:brightness-95"
+            >
+              恢复到最新
+            </button>
+            <button
+              onClick={() => setCloudDismissed(true)}
+              title="本次运行不再提示"
+              className="shrink-0 rounded p-1 text-[#8a6b4f]/70 transition hover:bg-black/[0.04] hover:text-[#8a6b4f]"
+            >
+              <X size={13} strokeWidth={1.8} />
+            </button>
+          </div>
+        )}
+        <CardList
+          cards={view === "wrong" ? wrongCards : (results ?? cards)}
+          deckName={deckName}
+          notetypes={notetypes}
+          loading={loading}
+          decks={decks}
+          selectedDeckId={view === "deck" ? selected : null}
+          onNewCard={openNewCard}
+          onOpenNav={() => setNavOpen(true)}
+          onCardContext={(e, card) =>
+            setMenu({ kind: "card", x: e.clientX, y: e.clientY, card })
+          }
+          onCardOpen={setViewCard}
+          onBlankContext={(e) =>
+            setMenu({ kind: "blank", x: e.clientX, y: e.clientY })
+          }
+          query={query}
+          onQueryChange={setQuery}
+          tokens={tokens}
+          searchDegraded={searchDegraded}
+          history={history}
+          onPickHistory={(q) => setQuery(q)}
+          onRemoveHistory={(q) => setHistory((h) => removeHistory(h, q))}
+          onClearHistory={() => setHistory(clearHistory())}
+          filterTag={filterTag}
+          filterType={filterType}
+          onFilterTag={setFilterTag}
+          onFilterType={setFilterType}
+          tags={tags}
+          searching={searching}
+          quota={quota}
+          onStartReview={() => setSession({ mode: "mixed", cardId: null, stage: "review" })}
+          onStartQuiz={handleStartQuiz}
+          variant={view}
+          wrongCounts={wrongMap}
+          wrongTotal={quota?.wrong_available ?? 0}
+          onStartConsolidate={() =>
+            setSession({ mode: "mixed", cardId: null, stage: "consolidate" })
+          }
+          reorderable={
+            view === "deck" && !!selected && !query.trim() && !loading && picked.size === 0
+          }
+          onReorder={handleReorder}
+          activeId={activeId}
+          selected={picked}
+          onToggleSelect={handleToggleSelect}
+          onClearSelection={clearPicked}
+          onBatchAction={batchAction}
+        />
+      </div>
 
       <NewCardModal
         open={modalOpen}

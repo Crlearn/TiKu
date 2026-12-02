@@ -62,6 +62,22 @@ describe("markerToDoc / docToMarker", () => {
     expect(docToMarker(doc)).toBe(src);
   });
 
+  it("图片宽度往返，?w= 进 attrs，越界值被钳制", () => {
+    const src = "![图](asset:6f1c9a2e-1f2b-4a3c-9d4e-2b7c8f9a0d1e.png?w=60)";
+    const doc = markerToDoc(src);
+    const img = doc.firstChild?.firstChild;
+    expect(img?.attrs.width).toBe(60);
+    expect(docToMarker(doc)).toBe(src);
+    // 越界值钳到 5~100，序列化后落回规范形态
+    const wide = markerToDoc("![图](asset:6f1c9a2e-1f2b-4a3c-9d4e-2b7c8f9a0d1e.png?w=250)");
+    const node = wide.firstChild?.firstChild;
+    expect(node?.attrs.width).toBe(100);
+    expect(docToMarker(wide)).toBe("![图](asset:6f1c9a2e-1f2b-4a3c-9d4e-2b7c8f9a0d1e.png?w=100)");
+    // 无宽度的图序列化不带参数
+    const plain = markerToDoc("![图](asset:6f1c9a2e-1f2b-4a3c-9d4e-2b7c8f9a0d1e.png)");
+    expect(plain.firstChild?.firstChild?.attrs.width).toBeNull();
+  });
+
   it("填空往返，带提示", () => {
     const src = "比重差 {{c1::小于}} 增长率的差 {{c2::绝对值::注意符号}}";
     const doc = markerToDoc(src);

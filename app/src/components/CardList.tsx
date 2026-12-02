@@ -1,4 +1,4 @@
-import { Check, Clock, FolderInput, Layers, Menu, Play, Search, Tag, Trash2, X } from "lucide-react";
+import { Check, Clock, Dices, FolderInput, LayoutGrid, Layers, List, Menu, Play, Search, Tag, Trash2, X } from "lucide-react";
 import {
   useMemo,
   useRef,
@@ -10,7 +10,8 @@ import {
 import { valueToPreviewSegments } from "../editor/serialize";
 import { useMediaUrl } from "../lib/media";
 import { splitByTokens } from "../lib/searchHighlight";
-import type { CardSummary, NotetypeInfo, ReviewQuota, TagStat } from "../types";
+import type { CardSummary, DeckNode, NotetypeInfo, ReviewQuota, TagStat } from "../types";
+import { api } from "../api";
 import { stateLabel, stateTone } from "../utils";
 import { Formula } from "./ContentView";
 
@@ -31,6 +32,12 @@ interface Props {
   searching: boolean;
   quota: ReviewQuota | null;
   onStartReview: () => void;
+  /** 随机测验：n 为抽取张数；deckIds 为勾选的卡组（各含子组），空 = 全库 */
+  onStartQuiz?: (n: number, deckIds: string[] | null) => void;
+  /** 卡组树（测验面板的勾选列表用），扁平按深度排好 */
+  decks?: DeckNode[];
+  /** 当前选中的卡组：打开测验面板时默认勾上它 */
+  selectedDeckId?: string | null;
   /** wrong = 错题集视图：不显示新建按钮，主按钮改为巩固 */
   variant?: "deck" | "wrong";
   /** 错题视图下每张卡的错误次数，key = card.id */
@@ -164,6 +171,9 @@ export function CardList({
   searching,
   quota,
   onStartReview,
+  onStartQuiz,
+  decks = [],
+  selectedDeckId = null,
   variant = "deck",
   wrongCounts,
   wrongTotal = 0,
@@ -192,13 +202,58 @@ export function CardList({
   const picking = (selected?.size ?? 0) > 0;
   /** 输入框聚焦且还没输入时展示历史 */
   const [histOpen, setHistOpen] = useState(false);
+  const [quizOpen, setQuizOpen] = useState(false);
+  /** 测验勾选的卡组。空集 = 全库；打开面板时以当前选中卡组为初始勾选 */
+  const [quizSel, setQuizSel] = useState<Set<string>>(new Set());
+  /** 所选卡组池子里有多少张卡（后端现算，含子树、按勾选取并集） */
+  const [quizPool, setQuizPool] = useState<number | null>(null);
   const blurTimer = useRef<number | null>(null);
+  /** 列表 / 网格视图，记在本机（纯观感偏好，不进库） */
+  const [cardView, setCardView] = useState<"list" | "grid">(() => {
+    try {
+      return localStorage.getItem("tiku.cardView") === "grid" ? "grid" : "list";
+    } catch {
+      return "list";
+    }
+  });
+  function changeCardView(v: "list" | "grid") {
+    setCardView(v);
+    try {
+      localStorage.setItem("tiku.cardView", v);
+    } catch {
+      /* 隐私模式写不了就只在本轮生效 */
+    }
+  }
   // 上限只是「今天还能学多少」，库里真有多少要看 available。
   // 以前两个数直接相加，界面上就出现了「共 8 张 · 待新学 19 · 待复习 100」这种假数。
   const newShown = quota ? Math.min(quota.new_left, quota.new_available) : 0;
   const reviewShown = quota ? Math.min(quota.review_left, quota.review_available) : 0;
   const todo = newShown + reviewShown;
   const isWrong = variant === "wrong";
+
+  // 打开测验面板时以当前选中卡组为初始勾选；全库视图则全不勾 = 全库
+  useEffect(() => {
+    if (!quizOpen) return;
+    setQuizSel(new Set(selectedDeckId ? [selectedDeckId] : []));
+  }, [quizOpen, selectedDeckId]);
+
+  // 勾选变化即刷新池子计数（面板内操作频率低，不防抖）
+  useEffect(() => {
+    if (!quizOpen) return;
+    let alive = true;
+    setQuizPool(null);
+    api
+      .quizPoolCount(quizSel.size ? [...quizSel] : null)
+      .then((n) => {
+        if (alive) setQuizPool(n);
+      })
+      .catch(() => {
+        if (alive) setQuizPool(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [quizOpen, quizSel]);
 
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropAt, setDropAt] = useState<{ id: string; before: boolean } | null>(null);
@@ -320,6 +375,80 @@ export function CardList({
               学习
               {todo > 0 && <span className="tabular-nums opacity-80">{todo}</span>}
             </button>
+            {onStartQuiz && (
+              <div className="relative shrink-0">
+                <button
+                  onClick={() => setQuizOpen((v) => !v)}
+                  title="无视限额与到期日，从当前范围随机抽几张卡练一练"
+                  className="flex items-center gap-1.5 rounded-md border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+                >
+                  <Dices size={12} strokeWidth={2} />
+                  测验
+                </button>
+                {quizOpen && (
+                  <>
+                    {/* 遮罩：点外面收起 */}
+                    <div className="fixed inset-0 z-10" onClick={() => setQuizOpen(false)} />
+                    <div className="absolute right-0 top-full z-20 mt-1.5 w-72 rounded-lg border border-line bg-surface p-2.5 shadow-lg">
+                      <p className="px-0.5 pb-1.5 text-[11px] leading-relaxed text-ink-faint">
+                        抽卡测验 · 勾选要出题的卡组（父组含子组），都不勾 = 全部卡片
+                      </p>
+                      <div className="max-h-44 overflow-y-auto rounded-md border border-line/70">
+                        {decks.map((d) => (
+                          <label
+                            key={d.id}
+                            className="flex cursor-pointer items-center gap-2 py-1 pr-2 text-[12px] text-ink-soft transition hover:bg-black/[0.03] hover:text-ink"
+                            style={{ paddingLeft: 8 + d.depth * 14 }}
+                          >
+                            <input
+                              type="checkbox"
+                              className="shrink-0 accent-[var(--color-accent,#b8452f)]"
+                              checked={quizSel.has(d.id)}
+                              onChange={() =>
+                                setQuizSel((s) => {
+                                  const next = new Set(s);
+                                  if (next.has(d.id)) next.delete(d.id);
+                                  else next.add(d.id);
+                                  return next;
+                                })
+                              }
+                            />
+                            <span className="truncate">{d.name}</span>
+                            <span className="ml-auto shrink-0 text-[10.5px] tabular-nums text-ink-faint">
+                              {d.card_count}
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                      <div className="mt-2 flex items-center justify-between px-0.5">
+                        <span className="text-[11px] tabular-nums text-ink-faint">
+                          {quizPool === null ? "统计中…" : `可选 ${quizPool} 张`}
+                        </span>
+                        <div className="flex gap-1">
+                          {[10, 20, 30, 50].map((n) => (
+                            <button
+                              key={n}
+                              onClick={() => {
+                                setQuizOpen(false);
+                                onStartQuiz(n, quizSel.size ? [...quizSel] : null);
+                              }}
+                              title={
+                                quizPool !== null && quizPool < n
+                                  ? `池子里只有 ${quizPool} 张，会全出`
+                                  : `随机抽 ${n} 张`
+                              }
+                              className="rounded border border-line px-2 py-1 text-[11.5px] tabular-nums text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+                            >
+                              {n}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
             <button
               onClick={onNewCard}
               className="shrink-0 rounded-md border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
@@ -380,6 +509,31 @@ export function CardList({
 
           {!isWrong && (
             <div className="flex shrink-0 items-center gap-1">
+              {/* 视图切换：列表（一行一张，信息全）/ 网格（拼图式，扫得快） */}
+              <div className="mr-1 flex items-center rounded border border-line p-0.5" role="group" aria-label="视图切换">
+                <button
+                  onClick={() => changeCardView("list")}
+                  title="列表视图"
+                  data-view-mode="list"
+                  aria-pressed={cardView === "list"}
+                  className={`grid h-5 w-5 place-items-center rounded transition ${
+                    cardView === "list" ? "bg-ink text-paper" : "text-ink-faint hover:text-ink-soft"
+                  }`}
+                >
+                  <List size={12} strokeWidth={2} />
+                </button>
+                <button
+                  onClick={() => changeCardView("grid")}
+                  title="网格视图"
+                  data-view-mode="grid"
+                  aria-pressed={cardView === "grid"}
+                  className={`grid h-5 w-5 place-items-center rounded transition ${
+                    cardView === "grid" ? "bg-ink text-paper" : "text-ink-faint hover:text-ink-soft"
+                  }`}
+                >
+                  <LayoutGrid size={12} strokeWidth={2} />
+                </button>
+              </div>
               <select
                 value={filterType ?? ""}
                 onChange={(e) => onFilterType?.(e.target.value || null)}
@@ -518,14 +672,20 @@ export function CardList({
             </p>
           </div>
         ) : (
-          <ul className="grid gap-2.5">
+          <ul
+            className={
+              cardView === "grid"
+                ? "grid gap-2.5 grid-cols-[repeat(auto-fill,minmax(210px,1fr))]"
+                : "grid gap-2.5"
+            }
+          >
             {cards.map((c) => {
               const picked = selected?.has(c.id) ?? false;
               return (
               <li
                 key={c.id}
                 data-card-id={c.id}
-                draggable={reorderable}
+                draggable={reorderable && cardView === "list"}
                 onDragStart={(e) => {
                   if (!reorderable) return;
                   setDragId(c.id);
@@ -557,7 +717,7 @@ export function CardList({
                     : activeId === c.id
                       ? "border-[#c9b9a3] bg-surface shadow-[0_2px_10px_rgba(34,37,42,0.09)]"
                       : "border-line bg-surface hover:border-[#d8cfc2] hover:shadow-[0_2px_8px_rgba(34,37,42,0.055)]"
-                } ${reorderable ? "cursor-grab active:cursor-grabbing" : ""} ${
+                } ${reorderable && cardView === "list" ? "cursor-grab active:cursor-grabbing" : ""} ${
                   dragId === c.id ? "opacity-40" : ""
                 }`}
               >
@@ -573,7 +733,7 @@ export function CardList({
                     typeBar[c.notetype_type] ?? "bg-[#d5cec2]"
                   }`}
                 />
-                <div className="flex items-start gap-2.5">
+                <div className={cardView === "grid" ? "flex flex-wrap items-start gap-1.5" : "flex items-start gap-2.5"}>
                   {(picking || picked) && (
                     <span
                       data-batch-check
@@ -593,7 +753,13 @@ export function CardList({
                   >
                     {c.notetype_name}
                   </span>
-                  <p className="min-w-0 flex-1 break-words text-[13.5px] leading-relaxed text-ink">
+                  <p
+                    className={
+                      cardView === "grid"
+                        ? "order-last mt-0.5 w-full min-w-0 break-words text-[13px] leading-relaxed text-ink line-clamp-6"
+                        : "min-w-0 flex-1 break-words text-[13.5px] leading-relaxed text-ink"
+                    }
+                  >
                     <PreviewLine
                       tokens={searchMode ? tokens : undefined}
                       value={
@@ -620,7 +786,11 @@ export function CardList({
                 </div>
 
                 {c.tags.length > 0 && (
-                  <div className={`mt-1.5 flex flex-wrap gap-1 ${picking ? "pl-[80px]" : "pl-[54px]"}`}>
+                  <div
+                    className={`mt-1.5 flex flex-wrap gap-1 ${
+                      cardView === "grid" ? "" : picking ? "pl-[80px]" : "pl-[54px]"
+                    }`}
+                  >
                     {c.tags.map((t) => (
                       <span
                         key={t}

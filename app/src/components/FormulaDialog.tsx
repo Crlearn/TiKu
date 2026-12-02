@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { Formula } from "./ContentView";
+import { api } from "../api";
+import {
+  extractWordMath,
+  hasEquationFallbackSignature,
+  latexTextToMath,
+  linearToLatex,
+  looksLikeLinearMath,
+  wordXmlToLatex,
+} from "../lib/omml";
 
 interface Props {
   open: boolean;
@@ -33,12 +42,15 @@ export function FormulaDialog({
 }: Props) {
   const [latex, setLatex] = useState(initial);
   const [display, setDisplay] = useState(initialDisplay);
+  /** WPS 堆叠公式压扁降级提示（文本没了结构，只能原样贴入让用户手动补） */
+  const [flattenedTip, setFlattenedTip] = useState(false);
   const areaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     if (!open) return;
     setLatex(initial);
     setDisplay(initialDisplay);
+    setFlattenedTip(false);
     // 打开即聚焦，用户可以立刻敲 LaTeX
     const t = requestAnimationFrame(() => areaRef.current?.focus());
     return () => cancelAnimationFrame(t);
@@ -107,7 +119,67 @@ export function FormulaDialog({
           ref={areaRef}
           rows={3}
           value={latex}
-          onChange={(e) => setLatex(e.target.value)}
+          onChange={(e) => {
+            setLatex(e.target.value);
+            setFlattenedTip(false);
+          }}
+          onPaste={(e) => {
+            // 粘的是 Word/WPS 公式：OMML、LaTeX 或线性串转成 LaTeX 进输入框，
+            // 别让降级文本糊进来
+            const html = e.clipboardData?.getData("text/html") ?? "";
+            const plain = e.clipboardData?.getData("text/plain") ?? "";
+            let text = "";
+            if (/omath/i.test(html)) {
+              const r = extractWordMath(html);
+              if (r) {
+                text = r.segments
+                  .map((s) => (s.kind === "math" ? s.latex : s.text))
+                  .join(" ")
+                  .trim();
+              }
+            }
+            if (text) {
+              e.preventDefault();
+              splice(text);
+              return;
+            }
+
+            // WPS「转换为LaTeX代码(L)」后复制出来的纯 LaTeX
+            const latex = latexTextToMath(plain);
+            if (latex) {
+              e.preventDefault();
+              splice(latex.latex);
+              if (latex.display) setDisplay(true);
+              return;
+            }
+
+            if (hasEquationFallbackSignature(html) && looksLikeLinearMath(plain)) {
+              e.preventDefault();
+              const raw = plain.trim();
+              const fallbackLatex = /[/_^]/.test(raw) ? linearToLatex(raw) : null;
+              const fallback = () => {
+                if (fallbackLatex) {
+                  splice(fallbackLatex);
+                } else {
+                  // WPS 专业格式的纯文本压扁了；Rust 也取不到结构时才原样贴入
+                  splice(raw);
+                  setFlattenedTip(true);
+                }
+              };
+              void api
+                .readWpsClipboardMath()
+                .then((xml) => {
+                  const r = xml ? wordXmlToLatex(xml) : null;
+                  if (r) {
+                    splice(r.latex);
+                    if (r.display) setDisplay(true);
+                    return;
+                  }
+                  fallback();
+                })
+                .catch(fallback);
+            }
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && trimmed) {
               e.preventDefault();
@@ -118,6 +190,13 @@ export function FormulaDialog({
           placeholder={"\\dfrac{A}{B} \\times \\dfrac{a-b}{1+a}"}
           className="w-full resize-none rounded-md border border-line bg-paper px-2.5 py-2 font-mono text-[12.5px] leading-relaxed outline-none focus:border-[#c9c1b5]"
         />
+
+        {flattenedTip && (
+          <p className="mt-1.5 rounded-md border border-[#d9a441]/40 bg-[#d9a441]/[0.07] px-2.5 py-1.5 text-[11.5px] leading-relaxed text-[#8a6116]">
+            没能从 WPS 剪贴板取到公式结构，已按原样贴入。可在 WPS 里右键公式选「转换为LaTeX代码(L)」后重新复制，
+            或对着原公式手动补「/」和括号。
+          </p>
+        )}
 
         <div className="mt-2 flex flex-wrap gap-1">
           {SNIPPETS.map((s) => (

@@ -5,7 +5,7 @@
 
 use crate::db::now_ms;
 use crate::srs::{apply, interval_days, interval_label, Rating, Sched};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -813,6 +813,76 @@ pub fn build_practice_queue(
     rows.collect()
 }
 
+/// 随机测验：无视限额与到期日，从给定卡组（各含子树）随机抽 N 张卡（每张展开成复习单元）。
+///
+/// `deck_ids` 语义分两档：`None` = 全库；`Some(&[])` 或勾选组全部失效 = 空队列
+/// （勾了组就按勾选范围出题，绝不悄悄退化成全库）。多个卡组取并集：各组的
+/// 子树前缀 OR 起来，同一张卡被两个选中组覆盖也只会出现一次（抽样对象是 card 集合）。
+///
+/// 抽样按「卡」不按「复习单元」：cloze 多组的卡抽中就是整卡全组，
+/// 不然一张卡会被拆成好几次出现、题目数也对不上「抽了几张」。
+/// 评分走与正常复习同一套 `grade`，所以测验同时在推进调度——
+/// 这正是「从已有组抽卡复习」的语义，抽到的 overdue 卡答完照常排到未来。
+pub fn build_quiz_queue(
+    conn: &Connection,
+    deck_ids: Option<&[String]>,
+    count: i64,
+) -> rusqlite::Result<Vec<QueueItem>> {
+    let count = count.clamp(1, 200);
+    // 组不存在或已删就静默跳过：面板里的勾选和列表之间可能有时间差
+    let mut prefixes: Vec<String> = Vec::new();
+    if let Some(ids) = deck_ids {
+        let mut stmt = conn.prepare("SELECT path FROM deck WHERE id = ?1 AND deleted = 0")?;
+        for id in ids {
+            if let Ok(p) = stmt.query_row(params![id], |r| r.get::<_, String>(0)) {
+                prefixes.push(format!("{p}%"));
+            }
+        }
+    }
+    let card_ids: Vec<String> = {
+        let where_clause = if deck_ids.is_none() {
+            // 没传范围 = 全库
+            "deleted = 0".to_string()
+        } else if prefixes.is_empty() {
+            // 明确勾了组但一个都没匹配上：空队列，不回退全库
+            "0".to_string()
+        } else {
+            let conds: Vec<String> = (1..=prefixes.len())
+                .map(|i| format!("path LIKE ?{i}"))
+                .collect();
+            format!(
+                "deleted = 0 AND deck_id IN (SELECT id FROM deck WHERE deleted = 0 AND ({}))",
+                conds.join(" OR ")
+            )
+        };
+        // count 已 clamp 成受控整数，直接内联进 SQL 安全
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM card WHERE {where_clause} ORDER BY RANDOM() LIMIT {count}"
+        ))?;
+        let rows = stmt.query_map(params_from_iter(prefixes.iter()), |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut out = Vec::new();
+    for id in &card_ids {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {QUEUE_COLUMNS}
+             FROM review r
+             JOIN card c ON c.id = r.card_id
+             JOIN notetype n ON n.id = c.notetype_id
+             WHERE r.deleted = 0 AND c.deleted = 0 AND c.id = ?1
+             ORDER BY r.cloze_gid"
+        ))?;
+        let rows = stmt.query_map(params![id], map_queue_row)?;
+        for item in rows {
+            out.push(item?);
+        }
+    }
+    Ok(out)
+}
+
 // ---------------- 评分 ----------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1501,5 +1571,36 @@ mod tests {
             )
             .unwrap();
         log_on_local_date(conn, card_id, &day);
+    }
+
+    #[test]
+    fn quiz_queue_combines_multiple_decks() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let d1 = db::create_deck(&conn, "资料分析", None).unwrap();
+        let d2 = db::create_deck(&conn, "言语理解", None).unwrap();
+        let sub = db::create_deck(&conn, "中心理解", Some(&d2.id)).unwrap();
+        let a = seed_card(&conn, &d1.id, "甲", "1");
+        let b = seed_card(&conn, &d2.id, "乙", "2");
+        let c = seed_card(&conn, &sub.id, "丙", "3");
+        let _unused = seed_card(&conn, &d2.id, "丁", "4"); // 不在勾选范围内的组
+
+        // 两个组并集：d1 全部 + d2 的子组 sub（不含 d2 直属的丁）
+        let ids = [d1.id.clone(), sub.id.clone()];
+        let q = build_quiz_queue(&conn, Some(&ids), 50).unwrap();
+        let got: HashSet<String> = q.iter().map(|i| i.card_id.clone()).collect();
+        assert!(got.contains(&a) && got.contains(&c));
+        assert!(!got.contains(&b), "乙在 d2 直属、未勾选 d2，不该出现");
+
+        // None = 全库
+        let all = build_quiz_queue(&conn, None, 50).unwrap();
+        let got: HashSet<String> = all.iter().map(|i| i.card_id.clone()).collect();
+        assert_eq!(got.len(), 4);
+
+        // 不存在的组：明确给了范围就空队列，不回退全库
+        let q = build_quiz_queue(&conn, Some(&[uuid::Uuid::new_v4().to_string()]), 50).unwrap();
+        assert!(q.is_empty());
+        std::mem::drop(conn);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

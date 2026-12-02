@@ -724,6 +724,9 @@ fn insert_review_units(
     Ok(())
 }
 
+/// 建卡（不带卡片级开关）。命令层统一走 `create_card_with_config`，
+/// 这里保留成对入口给测试与内部调用方，故允许暂未使用。
+#[allow(dead_code)]
 pub fn create_card(
     conn: &Connection,
     deck_id: &str,
@@ -1048,6 +1051,9 @@ pub fn restore_deck(conn: &Connection, id: &str) -> rusqlite::Result<usize> {
     Ok(n)
 }
 
+/// 更新卡（不带卡片级开关）。命令层统一走 `update_card_with_config`，
+/// 这里保留成对入口给测试与内部调用方，故允许暂未使用。
+#[allow(dead_code)]
 pub fn update_card(
     conn: &Connection,
     id: &str,

@@ -11,6 +11,7 @@
  *   $$...$$           独立公式（居中显示）
  *   ```lang ... ```    代码块（独占一行，语言可省略）
  *   ![alt](asset:id)  图片，id 由后端 `save_media` 生成并落在 <data>/media
+ *                     可带宽度参数 `?w=百分比`（5~100），省略 = 原尺寸
  *   {{c1::文字}}       填空（cloze）组，可带提示：{{c1::文字::提示}}
  *   {{blank:3}}       复习正面里被遮住的填空（3 = 字数），见 `render_template`
  *   <b>…</b>          加粗，另有 <i>斜体</i> / <u>下划线</u>，可嵌套
@@ -51,14 +52,15 @@ export interface OiRegion {
 export type Segment =
   | { type: "text"; text: string; marks?: MarkName[] }
   | { type: "math"; latex: string; display: boolean }
-  | { type: "image"; alt: string; asset: string; regions?: OiRegion[] }
+  | { type: "image"; alt: string; asset: string; width?: number; regions?: OiRegion[] }
   | { type: "code"; lang: string; text: string }
   | { type: "cloze"; gid: number; text: string; hint: string }
   /** 被复习界面遮住的填空：`{{blank:3}}` / `{{blank:3|提示}}`，3 是被遮的字数 */
   | { type: "blank"; width: number; hint: string };
 
-/** 只认 asset 引用，外部 http 图片不收（离线自用工具，外链随时会挂）。 */
-const IMAGE_RE = /^!\[([^\]]*)\]\(asset:([A-Za-z0-9-]+\.[A-Za-z0-9]+)\)/;
+/** 只认 asset 引用，外部 http 图片不收（离线自用工具，外链随时会挂）。
+ *  `?w=60` 是可选的显示宽度（容器宽度的百分比，5~100），Rust 侧输出同一形态。 */
+const IMAGE_RE = /^!\[([^\]]*)\]\(asset:([A-Za-z0-9-]+\.[A-Za-z0-9]+)(?:\?w=(\d{1,3}))?\)/;
 /** 图片后面紧跟的遮罩清单：`{{oi:gid,x,y,w,h,答案;…}}`，坐标是千分比 */
 const OI_RE = /^\{\{oi:([^}]*)\}\}/;
 
@@ -193,7 +195,13 @@ export function parseContent(src: string): Segment[] {
             i += oi[0].length;
           }
         }
-        out.push({ type: "image", alt: m[1], asset: m[2], regions });
+        out.push({
+          type: "image",
+          alt: m[1],
+          asset: m[2],
+          width: m[3] ? Math.max(5, Math.min(100, Number(m[3]))) : undefined,
+          regions,
+        });
         continue;
       }
     }

@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { parseContent, type MarkName, type OiRegion, type Segment } from "../lib/content";
 import { texToSvgSafe } from "../lib/mathjax";
 import { useMediaUrl } from "../lib/media";
@@ -14,9 +14,27 @@ interface FormulaProps {
   compact?: boolean;
 }
 
-/** LaTeX → 内联 SVG。纯展示组件，缓存与引擎都在 lib/mathjax。 */
+/** LaTeX → 内联 SVG。引擎懒加载（见 lib/mathjax），加载完成前先显示 LaTeX 原文。 */
 export function Formula({ latex, display, compact = false }: FormulaProps) {
-  const r = useMemo(() => texToSvgSafe(latex, display), [latex, display]);
+  const [r, setR] = useState<{ svg: string | null; error: string | null } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void texToSvgSafe(latex, display).then((v) => {
+      if (alive) setR(v);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [latex, display]);
+
+  if (!r) {
+    // 引擎还在加载：先占位显示原文（灰字），SVG 到位后自动替换
+    return (
+      <code className="rounded bg-black/[0.04] px-1 align-middle text-[0.88em] text-ink-faint">
+        {latex}
+      </code>
+    );
+  }
 
   if (!r.svg) {
     // 语法错误不吞掉：原样显示 LaTeX 并标红，用户能看出哪写错了
@@ -130,6 +148,7 @@ function Blank({
 function MediaImage({
   asset,
   alt,
+  width,
   regions,
   oiMask,
   openGids,
@@ -138,6 +157,8 @@ function MediaImage({
 }: {
   asset: string;
   alt: string;
+  /** 显示宽度：容器宽度的百分比（5~100），省略 = 原尺寸 */
+  width?: number;
   regions?: OiRegion[];
   oiMask?: boolean;
   /** 已经揭开的组号（含整面翻开时的当前组） */
@@ -155,11 +176,15 @@ function MediaImage({
     );
   }
   return (
-    <span className="relative my-2 inline-block max-w-full align-top">
+    <span
+      className="relative my-2 inline-block max-w-full align-top"
+      style={width ? { width: `${width}%` } : undefined}
+    >
       <img
         src={url}
         alt={alt}
         className="block max-h-[60vh] max-w-full rounded-md border border-line bg-white object-contain"
+        style={width ? { width: "100%", height: "auto" } : undefined}
       />
       {regions?.map((r, i) => {
         const open = !!openGids?.has(r.gid);
@@ -383,6 +408,7 @@ function renderSegments(
         key={i}
         asset={s.asset}
         alt={s.alt}
+        width={s.width}
         regions={s.regions}
         oiMask={opts?.oiMask}
         openGids={opts?.openGids}

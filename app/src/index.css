@@ -202,6 +202,7 @@ body {
   display: block;
   max-width: 100%;
   max-height: 38vh;
+  object-fit: contain;
   border: 1px solid var(--color-line);
   border-radius: 6px;
   background: #fff;
@@ -327,6 +328,33 @@ body {
 .tiku-oi-add:hover {
   color: var(--color-accent);
   border-color: rgba(184, 69, 47, 0.4);
+}
+/* 图片右下角的宽度手柄：拖动调显示宽度（百分比），双击恢复原尺寸。
+   与「＋ 遮罩」同层显示逻辑，放右下角偏上一点避免重叠 */
+.tiku-img-resize {
+  position: absolute;
+  right: 6px;
+  top: 4px;
+  display: none;
+  min-width: 26px;
+  padding: 1px 5px;
+  border: 1px solid var(--color-line);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.94);
+  font-size: 11px;
+  color: var(--color-ink-soft);
+  text-align: center;
+  cursor: ew-resize;
+  user-select: none;
+}
+.tiku-image-wrap.is-selected .tiku-img-resize,
+.tiku-image-wrap:hover .tiku-img-resize {
+  display: block;
+}
+.tiku-img-resize.is-dragging {
+  display: block;
+  color: var(--color-accent);
+  border-color: rgba(184, 69, 47, 0.5);
 }
 
 /* 填空：编辑时是朱砂色高亮，右上角标组号，方便看「哪几处是一组」 */

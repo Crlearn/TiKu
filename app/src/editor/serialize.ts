@@ -41,6 +41,7 @@ function inlineNode(seg: Segment): PMNode | null {
       return schema.node("image", {
         asset: seg.asset,
         alt: seg.alt,
+        width: seg.width ?? null,
         regions: seg.regions?.length ? seg.regions : null,
       });
     case "cloze":
@@ -165,7 +166,10 @@ function inlineMarker(parent: PMNode): string {
         out += `$$${child.attrs.latex}$$`;
         break;
       case "image": {
-        out += `![${child.attrs.alt ?? ""}](asset:${child.attrs.asset})`;
+        // 宽度参数与 Rust `content.rs` 的输出规则一致：5~100 的百分比才写，`?w=`
+        const w = Number(child.attrs.width);
+        const size = Number.isFinite(w) && w >= 5 && w <= 100 ? `?w=${Math.round(w)}` : "";
+        out += `![${child.attrs.alt ?? ""}](asset:${child.attrs.asset}${size})`;
         // 遮罩紧跟图片：坐标千分比，答案 uri 编码（它可能带逗号、分号、右花括号）
         const regions = child.attrs.regions;
         if (Array.isArray(regions) && regions.length) {

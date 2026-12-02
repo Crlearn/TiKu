@@ -137,6 +137,66 @@ fn unique_dir(base: &Path, stem: &str) -> PathBuf {
     p
 }
 
+/// 公历日期 → 自 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil）。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// 解析云端时间串为 epoch 毫秒。两种来源格式：
+/// WebDAV `getlastmodified`（RFC 1122，GMT，如 `Tue, 02 Dec 2026 05:00:00 GMT`）
+/// 与百度网盘（东八区，如 `2026-12-02 13:45`）。解析不了返回 None。
+pub fn parse_cloud_time(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let secs: i64 = if s.contains(',') {
+        // RFC 1122：星期, 日 月 年 时:分:秒 GMT
+        let t: Vec<&str> = s.split([' ', ':']).filter(|t| !t.is_empty()).collect();
+        if t.len() < 7 {
+            return None;
+        }
+        let d: i64 = t[1].parse().ok()?;
+        let m = match t[2] {
+            "Jan" => 1,
+            "Feb" => 2,
+            "Mar" => 3,
+            "Apr" => 4,
+            "May" => 5,
+            "Jun" => 6,
+            "Jul" => 7,
+            "Aug" => 8,
+            "Sep" => 9,
+            "Oct" => 10,
+            "Nov" => 11,
+            "Dec" => 12,
+            _ => return None,
+        };
+        let y: i64 = t[3].parse().ok()?;
+        let hh: i64 = t[4].parse().ok()?;
+        let mm: i64 = t[5].parse().ok()?;
+        let ss: i64 = t[6].parse().ok()?;
+        days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss
+    } else {
+        // 百度：东八区 `YYYY-MM-DD HH:MM`
+        let t: Vec<&str> = s.split(['-', ' ', ':']).filter(|t| !t.is_empty()).collect();
+        if t.len() < 5 {
+            return None;
+        }
+        let y: i64 = t[0].parse().ok()?;
+        let m: i64 = t[1].parse().ok()?;
+        let d: i64 = t[2].parse().ok()?;
+        let hh: i64 = t[3].parse().ok()?;
+        let mm: i64 = t[4].parse().ok()?;
+        // 字符串是东八区墙钟，换算 epoch 要减回 8 小时
+        days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 - 8 * 3600
+    };
+    Some(secs * 1000)
+}
+
 /// 只保留最新的 `keep` 份，返回被删掉的目录名。`keep <= 0` 表示不清理。
 fn prune(base: &Path, keep: usize) -> Vec<String> {
     let mut removed = Vec::new();
@@ -692,6 +752,10 @@ fn reorder_options(text: &str, mode: &str, seed: u64) -> String {
 /// 进度与元信息（状态 / 到期 / 间隔 / 错误次数 / 复习次数 / 创建 / 更新）整体受
 /// `include_progress` 控制——计划书里「是否带元信息」就是这一组。
 /// 首行加 UTF-8 BOM：不加的话 Excel 会把中文读成乱码。
+///
+/// 不带进度回调的便捷版：命令层与界面都用 `export_csv_with`，这里留给
+/// 测试与将来不需要进度的调用方，故允许暂未使用。
+#[allow(dead_code)]
 pub fn export_csv(
     conn: &Connection,
     path: &Path,
@@ -878,6 +942,9 @@ fn dump_table(
 /// `card.fields` 里的 doc JSON 原样保留，将来要写导入时靠它还原富内容；
 /// 只有用户选了「纯文本」才把 fields 换成 `to_plain` 的结果（那份导出是给人看的，
 /// 不再是可回灌的备份，所以 `format` 也跟着标成 `tiku-json-flat`）。
+///
+/// 不带进度回调的便捷版：命令层与界面都用 `export_json_with`。
+#[allow(dead_code)]
 pub fn export_json(
     conn: &Connection,
     path: &Path,
@@ -1773,5 +1840,25 @@ mod tests {
             ..Default::default()
         });
         assert!(plain.loses_analysis);
+    }
+
+    #[test]
+    fn parse_cloud_time_both_formats() {
+        // 2026-12-01 00:00:00 UTC = 1796083200 秒。两个格式都得回到同一个时刻
+        let ms = 1_796_083_200_000i64;
+        assert_eq!(
+            parse_cloud_time("Tue, 01 Dec 2026 00:00:00 GMT"),
+            Some(ms)
+        );
+        // 百度是东八区墙钟，同一时刻在字符串里是 08:00
+        assert_eq!(parse_cloud_time("2026-12-01 08:00"), Some(ms));
+        // 带秒的完整时间串（部分 WebDAV 服务器会给）
+        assert_eq!(
+            parse_cloud_time("Mon, 30 Mar 2026 12:30:45 GMT"),
+            Some(days_from_civil(2026, 3, 30) * 86_400_000 + (12 * 3600 + 30 * 60 + 45) * 1000)
+        );
+        // 解析不了的原样 None，调用方当作「比不出来」处理
+        assert_eq!(parse_cloud_time(""), None);
+        assert_eq!(parse_cloud_time("garbage"), None);
     }
 }

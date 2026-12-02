@@ -50,6 +50,7 @@ const mathBlockSpec = {
 /**
  * 图片。`regions` 是贴纸式挖空的遮罩块（千分比坐标），存成 JSON 串放进
  * `data-regions`，这样复制粘贴一段带遮罩的图不会把遮罩丢掉。
+ * `width` 是显示宽度（容器宽度的百分比 5~100），null = 原尺寸。
  */
 const imageSpec = {
   inline: true,
@@ -57,7 +58,7 @@ const imageSpec = {
   atom: true,
   selectable: true,
   marks: "",
-  attrs: { asset: {}, alt: { default: "" }, regions: { default: null } },
+  attrs: { asset: {}, alt: { default: "" }, width: { default: null }, regions: { default: null } },
   toDOM: (node: PMNode) =>
     [
       "img",
@@ -65,6 +66,7 @@ const imageSpec = {
         class: "tiku-image",
         "data-asset": node.attrs.asset,
         alt: node.attrs.alt,
+        "data-width": node.attrs.width ?? null,
         "data-regions": node.attrs.regions?.length ? JSON.stringify(node.attrs.regions) : null,
         src: "",
       },
@@ -79,9 +81,12 @@ const imageSpec = {
         } catch {
           regions = null;
         }
+        const rawW = el.getAttribute("data-width");
+        const width = rawW && Number.isFinite(Number(rawW)) ? Number(rawW) : null;
         return {
           asset: el.getAttribute("data-asset") ?? "",
           alt: el.getAttribute("alt") ?? "",
+          width,
           regions,
         };
       },

@@ -15,6 +15,10 @@ interface Props {
   mode: QueueMode;
   /** 非空时为「立即练习」：只练这一张卡，无视限额与到期日 */
   practiceCardId?: string | null;
+  /** 非空时为「随机测验」：从当前范围随机抽 N 张卡，评分照常推进调度 */
+  quizCount?: number | null;
+  /** 测验的卡组范围（各含子组），null/空 = 全库；与 deckId 独立，可跨组组合 */
+  quizDeckIds?: string[] | null;
   /** 本轮出完后是否自动进入错题巩固 */
   autoConsolidate?: boolean;
   /** 进入错题巩固（阶段二） */
@@ -55,6 +59,8 @@ export function ReviewScreen({
   deckName,
   mode,
   practiceCardId = null,
+  quizCount = null,
+  quizDeckIds = null,
   autoConsolidate = true,
   onConsolidate,
   onExit,
@@ -88,7 +94,9 @@ export function ReviewScreen({
       try {
         const items = practiceCardId
           ? await api.practiceQueue(practiceCardId)
-          : await api.reviewQueue(deckId, mode);
+          : quizCount
+            ? await api.quizQueue(quizDeckIds ?? (deckId ? [deckId] : null), quizCount)
+            : await api.reviewQueue(deckId, mode);
         if (!alive) return;
         setQueue(items);
         shownAt.current = Date.now();
@@ -99,7 +107,7 @@ export function ReviewScreen({
     return () => {
       alive = false;
     };
-  }, [deckId, mode, practiceCardId]);
+  }, [deckId, mode, practiceCardId, quizCount, quizDeckIds]);
 
   const total = queue?.length ?? 0;
   const card = queue?.[idx] ?? null;
@@ -238,7 +246,25 @@ export function ReviewScreen({
   }, [card, revealed, finished, grade, onExit]);
 
   const progress = total > 0 ? Math.min(1, idx / total) : 0;
-  const sceneName = practiceCardId ? "立即练习" : (deckName ?? "全部卡片");
+  const isQuiz = !practiceCardId && !!quizCount;
+  /** 测验按「卡」抽样，队列里的单元数不等于卡数（cloze 多组） */
+  const quizCards = useMemo(
+    () => (isQuiz && queue ? new Set(queue.map((q) => q.card_id)).size : 0),
+    [isQuiz, queue],
+  );
+  /** 测验范围的真实描述：可能是多组组合，不一定等于当前浏览的卡组 */
+  const quizScope = isQuiz
+    ? quizDeckIds && quizDeckIds.length
+      ? quizDeckIds.length === 1 && quizDeckIds[0] === deckId
+        ? (deckName ?? "卡组")
+        : `${quizDeckIds.length} 个卡组`
+      : "全部卡片"
+    : null;
+  const sceneName = practiceCardId
+    ? "立即练习"
+    : isQuiz
+      ? `随机测验 · ${quizScope}`
+      : (deckName ?? "全部卡片");
 
   if (error) {
     return (
@@ -276,7 +302,9 @@ export function ReviewScreen({
                 ? "正在准备队列…"
                 : finished
                   ? "本轮结束"
-                  : `新卡 ${counts.fresh} · 复习 ${counts.review}`}
+                  : isQuiz
+                    ? `共 ${total} 个复习单元`
+                    : `新卡 ${counts.fresh} · 复习 ${counts.review}`}
             </p>
           </div>
           <button
@@ -307,13 +335,37 @@ export function ReviewScreen({
               <Check size={26} strokeWidth={1.6} className="text-accent" />
             </div>
             <p className="text-[15px] font-medium text-ink">
-              {total === 0 ? "现在没有要学的内容" : "这一轮学完了"}
+              {total === 0
+                ? isQuiz
+                  ? "这个范围里还没有卡片"
+                  : "现在没有要学的内容"
+                : isQuiz
+                  ? "测验完成"
+                  : "这一轮学完了"}
             </p>
             <p className="mt-1.5 text-[12.5px] leading-relaxed text-ink-soft">
               {total === 0
-                ? "这个卡组今天的新卡额度用完了，也没有到期需要复习的卡片。"
-                : "已经记下的卡片会按间隔重复自动排到后面，不必再操心。"}
+                ? isQuiz
+                  ? "先在列表里建几张卡，再来抽卡测验。"
+                  : "这个卡组今天的新卡额度用完了，也没有到期需要复习的卡片。"
+                : isQuiz
+                  ? `抽了 ${quizCards} 张卡 · 共 ${total} 个复习单元，评分已按间隔重复排好。`
+                  : "已经记下的卡片会按间隔重复自动排到后面，不必再操心。"}
             </p>
+
+            {isQuiz && total > 0 && (
+              <p className="mt-4 text-[13px] tabular-nums text-ink">
+                正确率{" "}
+                <span
+                  className={`font-medium ${
+                    (tally.good + tally.hard) / total >= 0.8 ? "text-[#4c7a6f]" : "text-accent"
+                  }`}
+                >
+                  {Math.round(((tally.good + tally.hard) / total) * 100)}%
+                </span>
+                <span className="text-ink-faint">（记住 + 模糊算对）</span>
+              </p>
+            )}
 
             {total > 0 && (
               <div className="mt-6 grid grid-cols-3 gap-2">

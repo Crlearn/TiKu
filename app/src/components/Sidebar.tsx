@@ -22,11 +22,15 @@ interface Props {
   activeTag: string | null;
   onSelect: (id: string | null) => void;
   onSelectWrong: () => void;
+  /** 点统计行：全部卡片 / 待新学 / 待复习 */
+  onStatClick: (kind: "all" | "new" | "due") => void;
   /** 点标签 = 按它筛列表；点同一个再点一次 = 取消 */
   onSelectTag: (tag: string | null) => void;
   onTagContext: (e: ReactMouseEvent, tag: TagStat) => void;
   onCreateDeck: (name: string) => void;
   onDeckContext: (e: ReactMouseEvent, deck: DeckNode) => void;
+  /** 双击卡组名 = 直接改名（右键菜单里也有，双击更顺手） */
+  onDeckRename: (deck: DeckNode) => void;
   /** 拖动换父级：parentId 为 null 表示移到根 */
   onMoveDeck: (id: string, parentId: string | null) => void;
   /** 折叠 / 展开一个卡组（写进 deck.collapsed） */
@@ -42,12 +46,30 @@ interface Props {
 /** 「全部卡片」那一行也当落点用，单独给个哨兵值 */
 const ROOT_DROP = "__root__";
 
-function Stat({ label, value }: { label: string; value: number }) {
+/** 统计行：可点，点了就跳到对应视图 / 直接开一轮学习 */
+function Stat({
+  label,
+  value,
+  title,
+  onClick,
+}: {
+  label: string;
+  value: number;
+  title: string;
+  onClick: () => void;
+}) {
   return (
-    <div className="flex items-baseline justify-between">
-      <span className="font-medium text-ink-mid">{label}</span>
-      <span className="font-semibold tabular-nums text-ink">{value}</span>
-    </div>
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      className="group -mx-1.5 flex items-baseline justify-between rounded-md px-1.5 py-0.5 text-left transition hover:bg-black/[0.04]"
+    >
+      <span className="font-medium text-ink-mid transition group-hover:text-ink">{label}</span>
+      <span className="font-semibold tabular-nums text-ink transition group-hover:text-accent">
+        {value}
+      </span>
+    </button>
   );
 }
 
@@ -62,10 +84,12 @@ export function Sidebar({
   activeTag,
   onSelect,
   onSelectWrong,
+  onStatClick,
   onSelectTag,
   onTagContext,
   onCreateDeck,
   onDeckContext,
+  onDeckRename,
   onMoveDeck,
   onToggleCollapse,
   onOpenBackup,
@@ -195,9 +219,24 @@ export function Sidebar({
 
       {stats && (
         <div className="grid grid-cols-1 gap-1 px-4 pb-3 text-[12px] text-ink-soft">
-          <Stat label="卡片总数" value={stats.total_cards} />
-          <Stat label="待新学" value={stats.new_cards} />
-          <Stat label="待复习" value={stats.due_today} />
+          <Stat
+            label="卡片总数"
+            value={stats.total_cards}
+            title="查看全部卡片"
+            onClick={() => onStatClick("all")}
+          />
+          <Stat
+            label="待新学"
+            value={stats.new_cards}
+            title="开始学新卡"
+            onClick={() => onStatClick("new")}
+          />
+          <Stat
+            label="待复习"
+            value={stats.due_today}
+            title="开始复习到期卡片"
+            onClick={() => onStatClick("due")}
+          />
         </div>
       )}
 
@@ -249,6 +288,7 @@ export function Sidebar({
             <button
               key={d.id}
               onClick={() => onSelect(d.id)}
+              onDoubleClick={() => onDeckRename(d)}
               onContextMenu={(e) => {
                 e.preventDefault();
                 onDeckContext(e, d);
@@ -273,7 +313,7 @@ export function Sidebar({
                 endDrag();
                 if (id) onMoveDeck(id, d.id);
               }}
-              title={dragId && !droppable ? "不能放到自己或自己的子卡组里" : "拖到别的卡组上可换父级"}
+              title={dragId && !droppable ? "不能放到自己或自己的子卡组里" : "双击改名；拖到别的卡组上可换父级"}
               className={`flex w-full items-center justify-between gap-2 rounded-md py-1.5 pr-3 text-[13px] transition ${
                 overId === d.id
                   ? "bg-accent-soft text-accent ring-1 ring-inset ring-accent/40"

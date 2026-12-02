@@ -35,6 +35,9 @@ fn sniff_ext(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// 由文件名推断 MIME。界面走 asset 协议直读文件，不经过这里；
+/// 保留给测试与将来需要显式 Content-Type 的场景，故允许暂未使用。
+#[allow(dead_code)]
 pub fn mime_of(id: &str) -> &'static str {
     match id.rsplit_once('.').map(|(_, e)| e) {
         Some("png") => "image/png",

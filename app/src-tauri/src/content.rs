@@ -266,11 +266,21 @@ fn inline_marker(parent: &Value, gid: i64, reveal: bool, mark: bool) -> String {
             "math_inline" => out.push_str(&format!("${}$", attr_str(node, "latex"))),
             "math_block" => out.push_str(&format!("$${}$$", attr_str(node, "latex"))),
             "image" => {
-                out.push_str(&format!(
-                    "![{}](asset:{})",
-                    attr_str(node, "alt"),
-                    attr_str(node, "asset")
-                ));
+                // 宽度参数与前端 `serialize.ts` 一致：attrs.width 是 5~100 的百分比才写 `?w=`
+                if let Some(w) = attr_width(node) {
+                    out.push_str(&format!(
+                        "![{}](asset:{}?w={})",
+                        attr_str(node, "alt"),
+                        attr_str(node, "asset"),
+                        w
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "![{}](asset:{})",
+                        attr_str(node, "alt"),
+                        attr_str(node, "asset")
+                    ));
+                }
                 // 贴纸式挖空：遮罩清单紧跟在图片后面，坐标是千分比，答案做 uri 编码
                 let regions = attr_regions(node);
                 if !regions.is_empty() {
@@ -319,6 +329,20 @@ fn attr_regions(node: &Value) -> Vec<Value> {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default()
+}
+
+/// 图片显示宽度：`attrs.width` 取 5~100 的整数百分比，缺省/越界一律返回 None（原尺寸）。
+/// 与前端 `content.ts` 解析 `?w=` 的钳制范围必须一致。
+fn attr_width(node: &Value) -> Option<i64> {
+    let raw = node.get("attrs")?.get("width")?;
+    let w = raw
+        .as_i64()
+        .or_else(|| raw.as_f64().map(|f| f.round() as i64))?;
+    if (5..=100).contains(&w) {
+        Some(w)
+    } else {
+        None
+    }
 }
 
 /// 遮罩清单 → `{{oi:gid,x,y,w,h,答案;…}}`。与前端 `serialize.ts` 的写法必须一致。
@@ -512,6 +536,34 @@ mod tests {
         assert_eq!(
             to_marker_marked(&d, 1, false),
             "比重差 {{blank:2}} 与 {{blank:3|符号}}"
+        );
+    }
+
+    #[test]
+    fn image_width_becomes_w_param() {
+        // attrs.width 在 5~100 之间：输出 `?w=`，与前端 `?w=` 解析范围一致
+        let d = doc(vec![para(vec![json!({
+            "type": "image",
+            "attrs": { "asset": "a.png", "alt": "图", "width": 60 }
+        })])]);
+        assert_eq!(to_marker(&d, -1, true), "![图](asset:a.png?w=60)");
+        // 越界或缺省一律按原尺寸输出，不写参数
+        let big = doc(vec![para(vec![json!({
+            "type": "image",
+            "attrs": { "asset": "a.png", "alt": "图", "width": 300 }
+        })])]);
+        assert_eq!(to_marker(&big, -1, true), "![图](asset:a.png)");
+        // 遮罩与宽度可以同时存在
+        let both = doc(vec![para(vec![json!({
+            "type": "image",
+            "attrs": {
+                "asset": "a.png", "alt": "图", "width": 50,
+                "regions": [{ "gid": 1, "x": 0, "y": 0, "w": 500, "h": 500, "answer": "" }]
+            }
+        })])]);
+        assert_eq!(
+            to_marker(&both, -1, true),
+            "![图](asset:a.png?w=50){{oi:1,0,0,500,500,}}"
         );
     }
 

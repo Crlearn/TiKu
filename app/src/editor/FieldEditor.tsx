@@ -13,7 +13,7 @@ import { baseKeymap, toggleMark } from "prosemirror-commands";
 import { history, redo, undo } from "prosemirror-history";
 import { InputRule, inputRules } from "prosemirror-inputrules";
 import { keymap } from "prosemirror-keymap";
-import { Slice, type Node as PMNode, type ResolvedPos } from "prosemirror-model";
+import { Fragment, Slice, type Node as PMNode, type ResolvedPos } from "prosemirror-model";
 import { NodeSelection, Plugin, TextSelection, EditorState, type Command } from "prosemirror-state";
 import { Decoration, DecorationSet, EditorView, type ViewMutationRecord } from "prosemirror-view";
 import {
@@ -29,6 +29,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../api";
 import { ensureMediaUrl, uploadImage } from "../lib/media";
 import type { MarkName, OiRegion } from "../lib/content";
 import { detectIndentUnit, highlight, LANG_OPTIONS, resolveLang } from "../lib/highlight";
@@ -38,6 +39,15 @@ import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { FormulaDialog } from "../components/FormulaDialog";
 import { emptyDoc, schema } from "./schema";
 import { isDocEmpty, nextClozeGid, remapClozeGids } from "./serialize";
+import {
+  extractWordMath,
+  hasEquationFallbackSignature,
+  latexTextToMath,
+  linearToLatex,
+  looksLikeLinearMath,
+  type WordMathResult,
+} from "../lib/omml";
+import { prefetchTexMml, texToMmlCached } from "../lib/mathjax";
 
 /** 同编辑器内复制时塞进剪贴板的私有标记：用它区分「搬一段」和「从别的卡抄一段」 */
 const SELF_COPY_MIME = "application/x-tiku-editor";
@@ -290,18 +300,23 @@ function mathView(display: boolean, cbs: { current: Callbacks }) {
     dom.className = display ? "tiku-math-block" : "tiku-math-inline";
     dom.setAttribute("contenteditable", "false");
 
+    // 渲染是异步的（引擎懒加载）：用 token 防止旧结果覆盖新 LaTeX
+    let renderToken = 0;
     const render = () => {
       dom.dataset.latex = latex;
-      const r = texToSvgSafe(latex, display);
-      if (r.svg) {
-        dom.innerHTML = r.svg;
-        dom.classList.remove("is-error");
-        dom.title = "双击修改公式";
-      } else {
-        dom.textContent = `$${latex}$`;
-        dom.classList.add("is-error");
-        dom.title = r.error ?? "公式语法有误";
-      }
+      const token = ++renderToken;
+      void texToSvgSafe(latex, display).then((r) => {
+        if (token !== renderToken) return;
+        if (r.svg) {
+          dom.innerHTML = r.svg;
+          dom.classList.remove("is-error");
+          dom.title = "双击修改公式";
+        } else {
+          dom.textContent = `$${latex}$`;
+          dom.classList.add("is-error");
+          dom.title = r.error ?? "公式语法有误";
+        }
+      });
     };
     render();
 
@@ -355,6 +370,10 @@ const clamp1000 = (v: number) => Math.max(0, Math.min(1000, Math.round(v)));
 function imageView(node: PMNode, view: EditorView, getPos: () => number | undefined) {
   let asset = String(node.attrs.asset ?? "");
   let regions: OiRegion[] = Array.isArray(node.attrs.regions) ? node.attrs.regions : [];
+  /** 显示宽度：容器宽度的百分比（5~100），null = 原尺寸 */
+  let width: number | null = Number.isFinite(Number(node.attrs.width))
+    ? Number(node.attrs.width) || null
+    : null;
 
   const dom = document.createElement("span");
   dom.className = "tiku-image-wrap";
@@ -363,6 +382,20 @@ function imageView(node: PMNode, view: EditorView, getPos: () => number | undefi
   img.className = "tiku-image";
   img.alt = String(node.attrs.alt ?? "");
   dom.append(img);
+
+  /** 宽度落到 DOM：有宽度时容器按百分比撑，图随容器缩 */
+  const applyWidth = () => {
+    if (width) {
+      dom.style.width = `${width}%`;
+      img.style.width = "100%";
+      img.style.height = "auto";
+    } else {
+      dom.style.width = "";
+      img.style.width = "";
+      img.style.height = "";
+    }
+  };
+  applyWidth();
 
   const layer = document.createElement("span");
   layer.className = "tiku-oi-layer";
@@ -394,6 +427,66 @@ function imageView(node: PMNode, view: EditorView, getPos: () => number | undefi
     );
   });
   dom.append(addBtn);
+
+  // ---------------- 宽度手柄 ----------------
+  const wHandle = document.createElement("span");
+  wHandle.className = "tiku-img-resize";
+  wHandle.title = "拖动调宽度，双击恢复原尺寸";
+  const syncHandle = () => {
+    wHandle.textContent = width ? `${Math.round(width)}%` : "";
+  };
+  syncHandle();
+  wHandle.addEventListener("mousedown", (e) => e.preventDefault());
+  wHandle.addEventListener("dblclick", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const pos = getPos();
+    if (pos == null) return;
+    view.dispatch(
+      view.state.tr.setNodeMarkup(pos, undefined, {
+        ...view.state.doc.nodeAt(pos)?.attrs,
+        width: null,
+      }),
+    );
+  });
+  wHandle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // 百分比的分母是编辑器正文宽度（图片 wrap 的父级段落）
+    const host = dom.parentElement as HTMLElement | null;
+    const base = host?.clientWidth ?? 0;
+    if (!base) return;
+    const startPct = (img.getBoundingClientRect().width / base) * 100;
+    const startX = e.clientX;
+    let cur = Math.round(Math.max(5, Math.min(100, startPct)));
+    wHandle.setPointerCapture(e.pointerId);
+    wHandle.classList.add("is-dragging");
+
+    const move = (ev: PointerEvent) => {
+      cur = Math.round(Math.max(5, Math.min(100, startPct + ((ev.clientX - startX) / base) * 100)));
+      width = cur;
+      applyWidth();
+      wHandle.textContent = `${cur}%`;
+    };
+    const up = () => {
+      wHandle.classList.remove("is-dragging");
+      wHandle.removeEventListener("pointermove", move);
+      wHandle.removeEventListener("pointerup", up);
+      syncHandle();
+      const pos = getPos();
+      if (pos == null) return;
+      view.dispatch(
+        view.state.tr.setNodeMarkup(pos, undefined, {
+          ...view.state.doc.nodeAt(pos)?.attrs,
+          width: cur,
+        }),
+      );
+    };
+    wHandle.addEventListener("pointermove", move);
+    wHandle.addEventListener("pointerup", up);
+  });
+  dom.append(wHandle);
 
   const load = () => {
     const id = asset;
@@ -564,6 +657,12 @@ function imageView(node: PMNode, view: EditorView, getPos: () => number | undefi
         load();
       }
       img.alt = String(next.attrs.alt ?? "");
+      const nw = Number.isFinite(Number(next.attrs.width)) ? Number(next.attrs.width) || null : null;
+      if (nw !== width) {
+        width = nw;
+        applyWidth();
+        syncHandle();
+      }
       const nr: OiRegion[] = Array.isArray(next.attrs.regions) ? next.attrs.regions : [];
       // 内容变了才重画：拖动过程中文档没变，重画会把正在拖的节点换掉
       const changed =
@@ -695,13 +794,88 @@ function codeView(node: PMNode, view: EditorView, getPos: () => number | undefin
 
 // ---------------- 工具条动作 ----------------
 
-function insertImage(view: EditorView, asset: string, alt: string) {
-  view.dispatch(
+/** 当前选区里有没有公式节点（决定复制时是否走 MathML 序列化） */
+function selectionHasMath(state: EditorState): boolean {
+  let has = false;
+  state.selection.content().content.descendants((n) => {
+    if (n.type.name === "math_inline" || n.type.name === "math_block") has = true;
+  });
+  return has;
+}
+
+function insertImage(view: EditorView, asset: string, alt: string) {  view.dispatch(
     view.state.tr
       .replaceSelectionWith(schema.nodes.image.create({ asset, alt }))
       .scrollIntoView(),
   );
   view.focus();
+}
+
+/**
+ * 粘贴 Word 公式：把转换出的片段插进文档。
+ * 全行内 → 直接塞进当前段落；含块级公式 → 按段落组织后整块替换。
+ */
+function insertWordMath(
+  view: EditorView,
+  result: WordMathResult,
+  onError: (msg: string) => void,
+) {
+  const { tr, selection } = view.state;
+  // 光标所在段落已经有文字时一律按行内插入——用户是在句子中间粘公式，
+  // 独立公式会把它劈成独占一行（观感像插了张图片），Word 里也不会这样。
+  // 只有粘在空段落里才保留「整段一个公式」的块级形态与居中排版。
+  const paraHasText = selection.$from.parent.textContent.trim().length > 0;
+  const hasBlock =
+    !paraHasText && result.segments.some((s) => s.kind === "math" && s.block);
+
+  const mathNode = (latex: string, block: boolean) =>
+    block
+      ? schema.nodes.math_block.create({ latex })
+      : schema.nodes.math_inline.create({ latex });
+
+  if (!hasBlock) {
+    const inline: PMNode[] = [];
+    for (const seg of result.segments) {
+      if (seg.kind === "text") {
+        const t = seg.text.trim();
+        if (t) inline.push(schema.text(t));
+      } else if (seg.latex) {
+        inline.push(mathNode(seg.latex, false));
+      }
+    }
+    if (!inline.length) return;
+    tr.replaceSelection(new Slice(Fragment.fromArray(inline), 0, 0));
+  } else {
+    const top: PMNode[] = [];
+    let buf: PMNode[] = [];
+    const flush = () => {
+      if (buf.length) top.push(schema.nodes.paragraph.create(null, buf));
+      buf = [];
+    };
+    for (const seg of result.segments) {
+      if (seg.kind === "text") {
+        const t = seg.text.trim();
+        if (t) buf.push(schema.text(t));
+      } else if (seg.latex) {
+        if (seg.block) {
+          flush();
+          top.push(mathNode(seg.latex, true));
+        } else {
+          buf.push(mathNode(seg.latex, false));
+        }
+      }
+    }
+    flush();
+    if (!top.length) return;
+    tr.replaceSelection(new Slice(Fragment.fromArray(top), 0, 0));
+  }
+
+  view.dispatch(tr.scrollIntoView());
+  if (result.degraded > 0) {
+    onError(
+      `公式已粘贴，其中 ${result.degraded} 处结构未能识别、按原文文本嵌入，建议双击公式核对`,
+    );
+  }
 }
 
 /**
@@ -865,9 +1039,29 @@ export function FieldEditor({
         code_block: codeView,
       },
       handleDOMEvents: {
-        // 给同编辑器内的复制/剪切打标记，粘贴时据此保留原 gid
-        copy(_view, event) {
-          event.clipboardData?.setData(SELF_COPY_MIME, editorId.current);
+        // 给同编辑器内的复制/剪切打标记，粘贴时据此保留原 gid。
+        // 复制含公式的内容时顺带把 [data-latex] 节点换成 MathML——
+        // Word 粘贴 MathML 会自动转成原生公式（Office 官方通路）。
+        copy(view, event) {
+          const data = (event as ClipboardEvent).clipboardData;
+          data?.setData(SELF_COPY_MIME, editorId.current);
+          if (data && selectionHasMath(view.state)) {
+            const slice = view.state.selection.content();
+            const { dom, text } = view.serializeForClipboard(slice);
+            let missing = false;
+            dom.querySelectorAll<HTMLElement>("[data-latex]").forEach((el) => {
+              const latex = el.getAttribute("data-latex") ?? "";
+              const mml = latex ? texToMmlCached(latex) : null;
+              if (mml) el.innerHTML = mml;
+              else missing = true;
+            });
+            data.setData("text/html", dom.innerHTML);
+            data.setData("text/plain", text);
+            if (missing) {
+              cbRef.current.onError("部分公式的 Word 形式还在准备中，稍等片刻再复制即可");
+            }
+            return true; // PM 不再自己序列化
+          }
           return false;
         },
         cut(_view, event) {
@@ -954,6 +1148,81 @@ export function FieldEditor({
       handlePaste(view, event) {
         pastingSelf.current =
           event.clipboardData?.getData(SELF_COPY_MIME) === editorId.current;
+        const html = event.clipboardData?.getData("text/html") ?? "";
+        const plain = event.clipboardData?.getData("text/plain") ?? "";
+
+        // Word 公式：剪贴板 HTML 带 OMML（<m:oMath>），转 LaTeX 后建成公式节点
+        if (/omath/i.test(html)) {
+          const converted = extractWordMath(html);
+          if (converted) {
+            event.preventDefault();
+            insertWordMath(view, converted, (m) => cbRef.current.onError(m));
+            return true;
+          }
+        }
+
+        // WPS「转换为LaTeX代码(L)」后复制出来的就是纯 LaTeX，直接建成公式节点
+        const latex = latexTextToMath(plain);
+        if (latex) {
+          event.preventDefault();
+          insertMath(view, latex.latex, latex.display);
+          return true;
+        }
+
+        // WPS 专业格式（上下堆叠）：HTML 里只有 ksohtml 截图，text/plain 是压扁的
+        // （分子分母直接拼接）。真实 OMML 在 WPS 的私有剪贴板格式里，JS 看不到，
+        // 所以这里必须请 Rust 把 zip / OLE Embed Source 里的 document.xml 取回来。
+        if (hasEquationFallbackSignature(html) && looksLikeLinearMath(plain)) {
+          event.preventDefault();
+          const item = Array.from(event.clipboardData?.items ?? []).find((it) =>
+            it.type.startsWith("image/"),
+          );
+          const file = item?.getAsFile() ?? null;
+          const raw = plain.trim();
+          const fallbackLatex = /[/_^]/.test(raw) ? linearToLatex(raw) : null;
+
+          const fallback = () => {
+            if (fallbackLatex) {
+              insertMath(view, fallbackLatex, false);
+              return;
+            }
+            if (file) {
+              setUploading(true);
+              void uploadImage(file)
+                .then((asset) => {
+                  const alt = (file.name || "粘贴的图片").replace(/\.[^.]+$/, "") || "图片";
+                  insertImage(view, asset, alt);
+                })
+                .catch((e) => cbRef.current.onError(e instanceof Error ? e.message : String(e)))
+                .finally(() => setUploading(false));
+              cbRef.current.onError(
+                "没能从 WPS 剪贴板取到公式结构，已按截图贴为图片；可在 WPS 里右键「转换为LaTeX代码」后重新复制",
+              );
+              return;
+            }
+            if (raw) {
+              view.dispatch(view.state.tr.insertText(raw).scrollIntoView());
+              view.focus();
+              cbRef.current.onError(
+                "没能从 WPS 剪贴板取到公式结构，已按原样贴入；可在 WPS 里右键「转换为LaTeX代码」后重新复制",
+              );
+            }
+          };
+
+          void api
+            .readWpsClipboardMath()
+            .then((xml) => {
+              const converted = xml ? extractWordMath(xml) : null;
+              if (converted) {
+                insertWordMath(view, converted, (m) => cbRef.current.onError(m));
+                return;
+              }
+              fallback();
+            })
+            .catch(() => fallback());
+          return true;
+        }
+
         const items = Array.from(event.clipboardData?.items ?? []);
         const item = items.find((it) => it.type.startsWith("image/"));
         const file = item?.getAsFile();
@@ -999,6 +1268,16 @@ export function FieldEditor({
     if (!view || !doc || doc === lastDoc.current) return;
     lastDoc.current = doc;
     view.updateState(EditorState.create({ doc, plugins }));
+  }, [doc]);
+
+  // 预热文档里所有公式的 MathML（复制到 Word 用）；引擎懒加载，失败静默走降级
+  useEffect(() => {
+    if (!doc) return;
+    doc.descendants((n) => {
+      if ((n.type.name === "math_inline" || n.type.name === "math_block") && n.attrs.latex) {
+        void prefetchTexMml(String(n.attrs.latex));
+      }
+    });
   }, [doc]);
 
   /** 配色开关变了要重算 decoration：空事务足以让 ProseMirror 重取一次 props.decorations */

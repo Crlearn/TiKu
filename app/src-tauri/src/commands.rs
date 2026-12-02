@@ -3,6 +3,7 @@ use crate::db::{self, CardSummary, Db, DeckNode, DeckStats, NotetypeInfo};
 use crate::review;
 use crate::search;
 use crate::srs;
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 fn lock<'a>(
@@ -341,6 +342,53 @@ pub fn practice_queue(db: State<Db>, card_id: String) -> Result<Vec<review::Queu
     review::build_practice_queue(&conn, &card_id).map_err(|e| e.to_string())
 }
 
+/// 随机测验：从若干卡组（各含子组）的并集里随机抽 N 张卡，评分照常推进调度。
+#[tauri::command]
+pub fn quiz_queue(
+    db: State<Db>,
+    deck_ids: Option<Vec<String>>,
+    count: i64,
+) -> Result<Vec<review::QueueItem>, String> {
+    let conn = lock(&db)?;
+    review::build_quiz_queue(&conn, deck_ids.as_deref(), count).map_err(|e| e.to_string())
+}
+
+/// 测验面板的池子计数：给定卡组（各含子树）里未删卡片总数，供前端显示「可选 X 张」。
+#[tauri::command]
+pub fn quiz_pool_count(db: State<Db>, deck_ids: Option<Vec<String>>) -> Result<i64, String> {
+    let conn = lock(&db)?;
+    let ids = deck_ids.unwrap_or_default();
+    if ids.is_empty() {
+        return conn
+            .query_row("SELECT COUNT(*) FROM card WHERE deleted = 0", [], |r| r.get(0))
+            .map_err(|e| e.to_string());
+    }
+    let mut prefixes: Vec<String> = Vec::new();
+    for id in &ids {
+        if let Ok(p) = conn.query_row(
+            "SELECT path FROM deck WHERE id = ?1 AND deleted = 0",
+            rusqlite::params![id],
+            |r| r.get::<_, String>(0),
+        ) {
+            prefixes.push(format!("{p}%"));
+        }
+    }
+    if prefixes.is_empty() {
+        return Ok(0);
+    }
+    let conds: Vec<String> = (1..=prefixes.len()).map(|i| format!("path LIKE ?{i}")).collect();
+    conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM card WHERE deleted = 0 AND deck_id IN
+             (SELECT id FROM deck WHERE deleted = 0 AND ({}))",
+            conds.join(" OR ")
+        ),
+        rusqlite::params_from_iter(prefixes.iter()),
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn review_preview(
     db: State<Db>,
@@ -427,6 +475,23 @@ pub fn render_formula_png(
     };
     let out = crate::render::svg_to_png(&svg, scale.unwrap_or(2.0), background)?;
     Ok(tauri::ipc::Response::new(out.png))
+}
+
+/// 读取 WPS 复制公式时放在私有剪贴板格式里的 OMML（zip 包 / OLE Embed Source）。
+///
+/// WebView 的 `ClipboardEvent` 只能拿到 text/html 里的截图和压扁的纯文本，
+/// 分式结构在文本层已经丢了；这条命令把 WPS 真正保存的 XML 取回来。
+/// 返回 `None` 表示当前剪贴板不是 WPS 公式（或没有可用的 OMML）。
+#[tauri::command]
+pub fn read_wps_clipboard_math() -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        Ok(crate::wps_clipboard::read_wps_math_xml())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(None)
+    }
 }
 
 /// 收一张图片，落进 `<data>/media`，返回卡片里引用的 id。
@@ -605,6 +670,99 @@ pub async fn cloud_upload(
 #[tauri::command]
 pub async fn cloud_delete(config: crate::webdav::CloudConfig, name: String) -> Result<(), String> {
     crate::webdav::delete(&config, &name)
+}
+
+/// 云端最新备份与本地库的时间对比：多设备场景下，启动时检查「别的机器是不是传了新的」。
+///
+/// WebDAV 配置了就走 WebDAV，否则看百度是否已登录；两取一（界面也是二选一互斥）。
+/// `newer` 只做提示，恢复永远要用户点确认——自动覆盖本地库太危险。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudLatestInfo {
+    pub provider: Option<String>,
+    pub latest_name: Option<String>,
+    pub latest_bytes: Option<u64>,
+    pub latest_modified: Option<String>,
+    pub latest_ms: Option<i64>,
+    pub local_ms: Option<i64>,
+    pub newer: bool,
+    pub error: Option<String>,
+}
+
+/// (ms, name, bytes, modified_raw)
+type Latest = (i64, String, u64, String);
+
+fn pick_latest(best: &mut Option<Latest>, files: Vec<(String, u64, String)>) {
+    for (name, bytes, modified) in files {
+        if let Some(ms) = crate::backup::parse_cloud_time(&modified) {
+            if best.as_ref().map_or(true, |(b, _, _, _)| ms > *b) {
+                *best = Some((ms, name, bytes, modified));
+            }
+        }
+    }
+}
+
+fn cloud_latest_impl() -> CloudLatestInfo {
+    let mut info = CloudLatestInfo {
+        provider: None,
+        latest_name: None,
+        latest_bytes: None,
+        latest_modified: None,
+        latest_ms: None,
+        local_ms: None,
+        newer: false,
+        error: None,
+    };
+
+    let mut best: Option<Latest> = None;
+    if let Some(cfg) = crate::webdav::load_config() {
+        info.provider = Some("webdav".into());
+        match crate::webdav::list(&cfg) {
+            Ok(files) => pick_latest(
+                &mut best,
+                files.into_iter().map(|f| (f.name, f.bytes, f.modified)).collect(),
+            ),
+            Err(e) => info.error = Some(e),
+        }
+    } else if crate::baidu::current_status().authorized {
+        info.provider = Some("baidu".into());
+        match crate::baidu::list() {
+            Ok(files) => pick_latest(
+                &mut best,
+                files.into_iter().map(|f| (f.name, f.bytes, f.modified)).collect(),
+            ),
+            Err(e) => info.error = Some(e),
+        }
+    }
+
+    if let Some((ms, name, bytes, modified)) = best {
+        info.latest_ms = Some(ms);
+        info.latest_name = Some(name);
+        info.latest_bytes = Some(bytes);
+        info.latest_modified = Some(modified);
+    }
+
+    let db_path = crate::data_dir().join("tiku.db");
+    info.local_ms = std::fs::metadata(&db_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+
+    // 百度的时间串只精确到分钟，留 90 秒余量免得自己刚传完就被提示「云端更新」
+    info.newer = match (info.latest_ms, info.local_ms) {
+        (Some(latest), Some(local)) => latest > local + 90_000,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    info
+}
+
+#[tauri::command]
+pub async fn cloud_latest() -> Result<CloudLatestInfo, String> {
+    // 与 cloud_list / baidu_list 同一模式：阻塞的网络调用直接跑。
+    // 启动时只查这一次，卡一下运行时线程可以接受。
+    Ok(cloud_latest_impl())
 }
 
 #[tauri::command]

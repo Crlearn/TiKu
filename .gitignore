@@ -14,6 +14,17 @@ app/_verify/*.log
 # 工作区记忆（个人偏好与路径，不进仓库）
 .workbuddy/
 
+# 编辑器临时附件（Trae 上传副本）
+.trae/
+
+# 个人文档、截图与本机操作说明（一律不入库）
+*.docx
+*.doc
+*.pdf
+gitlog.png
+操作清单.md
+.vite/
+
 # 系统垃圾
 Thumbs.db
 .DS_Store

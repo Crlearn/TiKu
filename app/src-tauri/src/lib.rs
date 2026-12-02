@@ -10,6 +10,7 @@ mod review;
 mod search;
 mod srs;
 mod webdav;
+mod wps_clipboard;
 
 use std::path::PathBuf;
 use tauri::Manager;
@@ -66,6 +67,8 @@ pub fn run() {
             commands::set_deck_limits,
             commands::review_queue,
             commands::practice_queue,
+            commands::quiz_queue,
+            commands::quiz_pool_count,
             commands::review_preview,
             commands::grade_review,
             commands::consolidate_queue,
@@ -73,6 +76,7 @@ pub fn run() {
             commands::consolidate_settings,
             commands::list_wrong_cards,
             commands::render_formula_png,
+            commands::read_wps_clipboard_math,
             commands::save_media,
             commands::read_media,
             commands::default_backup_dir,
@@ -94,6 +98,7 @@ pub fn run() {
             commands::cloud_list,
             commands::cloud_download,
             commands::cloud_delete,
+            commands::cloud_latest,
             commands::baidu_status,
             commands::baidu_authorize_url,
             commands::baidu_open_authorize,

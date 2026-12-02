@@ -195,4 +195,19 @@ describe("图片上的贴纸式挖空", () => {
     const text = plainText(`![图](asset:${A}){{oi:1,100,200,300,400,%E5%B0%8F}}`);
     expect(text).toBe("［图：图］");
   });
+
+  it("?w= 宽度参数：合法值带出，越界钳制，缺省不带", () => {
+    const ok = parseContent(`![图](asset:${A}?w=60)`);
+    expect(ok[0]).toMatchObject({ type: "image", width: 60 });
+    // 越界钳到 100
+    const big = parseContent(`![图](asset:${A}?w=250)`);
+    expect(big[0]).toMatchObject({ type: "image", width: 100 });
+    // 没有宽度参数时 undefined，后面的正文照常解析
+    const none = parseContent(`![图](asset:${A}) 正文`);
+    expect(none[0]).toMatchObject({ type: "image", width: undefined });
+    expect(none[1]).toMatchObject({ type: "text", text: " 正文" });
+    // 宽度与遮罩可以同时存在
+    const both = parseContent(`![图](asset:${A}?w=50){{oi:1,0,0,500,500,}}`);
+    expect(both[0]).toMatchObject({ type: "image", width: 50 });
+  });
 });
