@@ -1,0 +1,531 @@
+@import "tailwindcss";
+@import "misans/lib/Normal/MiSansVF.min.css";
+
+@theme {
+  --color-paper: #faf8f5;
+  --color-surface: #ffffff;
+  --color-ink: #22252a;
+  --color-ink-mid: #3f444b;
+  --color-ink-soft: #565b63;
+  --color-ink-faint: #767c85;
+  --color-line: #e9e4dc;
+  --color-accent: #b8452f;
+  --color-accent-soft: #f6ece8;
+  /* 代码用等宽字体，MiSans 不是等宽，不能顶替。Consolas 是 Windows 自带，
+     其余按平台依次退让，不做网络加载 */
+  --font-mono: ui-monospace, "Cascadia Mono", "Cascadia Code", Consolas,
+    "JetBrains Mono", Menlo, "DejaVu Sans Mono", monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: "MiSans VF", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", system-ui,
+    sans-serif;
+  background: var(--color-paper);
+  color: var(--color-ink);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: var(--color-accent-soft);
+}
+
+/* 细滚动条 */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: #dcd6cc;
+  border-radius: 4px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 卡片正文里的公式：MathJax 输出是带 viewBox 的 <svg>（外面还包一层 mjx-container），
+   宽度跟随容器缩放、高度按比例走，窄窗口和长公式才不会溢出。
+   svg 默认 display:block，会让 text-align:center 失效，独立公式必须显式改回 inline-block */
+.tiku-content svg,
+.tiku-editor svg {
+  display: inline-block;
+  max-width: 100%;
+  height: auto;
+}
+.tiku-content mjx-container {
+  max-width: 100%;
+}
+
+/* 加粗 / 斜体 / 下划线：正文与编辑器共用一套观感。
+   中文字体没有斜体字形，交给浏览器做倾斜（synthetic oblique）反而更像笔记里的强调 */
+.tiku-content strong,
+.tiku-editor strong {
+  font-weight: 600;
+}
+.tiku-content em,
+.tiku-editor em {
+  font-style: italic;
+}
+.tiku-content u,
+.tiku-editor u {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2.5px;
+}
+
+/* ---------------- 字段编辑器（ProseMirror） ---------------- */
+
+.tiku-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 4px;
+}
+.tiku-toolbar button {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
+  color: var(--color-ink-faint);
+  transition: background 0.12s, color 0.12s;
+}
+.tiku-toolbar button:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.045);
+  color: var(--color-ink);
+}
+.tiku-toolbar button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+/* 光标所在处已带上的样式（加粗 / 斜体 / 下划线） */
+.tiku-toolbar button.is-active {
+  background: rgba(184, 69, 47, 0.09);
+  color: var(--color-accent);
+}
+
+.tiku-editor-host {
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  background: var(--color-paper);
+}
+.tiku-editor {
+  min-height: 3.1rem;
+  max-height: 42vh;
+  overflow-y: auto;
+  padding: 7px 10px;
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--color-ink);
+  outline: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tiku-editor:focus {
+  border-color: transparent;
+}
+.tiku-editor-host:focus-within {
+  border-color: #c9c1b5;
+}
+.tiku-editor p {
+  margin: 0;
+}
+
+.tiku-editor-placeholder {
+  position: absolute;
+  top: 7px;
+  left: 10px;
+  pointer-events: none;
+  font-size: 13px;
+  color: var(--color-ink-faint);
+}
+
+.tiku-math-inline,
+.tiku-math-block {
+  border-radius: 4px;
+  cursor: pointer;
+}
+.tiku-math-inline {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.tiku-math-block {
+  display: block;
+  margin: 4px 0;
+  padding: 2px 0;
+  text-align: center;
+  overflow-x: auto;
+}
+.tiku-math-inline svg,
+.tiku-math-block svg {
+  max-width: 100%;
+  height: auto;
+}
+.tiku-math-inline.is-selected,
+.tiku-math-block.is-selected {
+  background: var(--color-accent-soft);
+  outline: 1px solid rgba(184, 69, 47, 0.35);
+}
+.tiku-math-inline.is-error,
+.tiku-math-block.is-error {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.86em;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  padding: 0 3px;
+}
+
+.tiku-image-wrap {
+  display: inline-block;
+  position: relative;
+  max-width: 100%;
+  border-radius: 6px;
+}
+.tiku-image-wrap.is-selected {
+  outline: 2px solid rgba(184, 69, 47, 0.45);
+}
+.tiku-image-wrap.is-missing::after {
+  content: "（图片读取失败）";
+  font-size: 11.5px;
+  color: var(--color-ink-faint);
+}
+.tiku-image {
+  display: block;
+  max-width: 100%;
+  max-height: 38vh;
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  background: #fff;
+}
+
+/* ---------------- 图片上的贴纸式挖空（编辑器） ---------------- */
+
+/* 遮罩层铺满图片，只负责定位；本身不吃鼠标，否则拖不动图片上的文字 */
+.tiku-oi-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.tiku-oi-box {
+  position: absolute;
+  pointer-events: auto;
+  cursor: move;
+  border: 1px dashed rgba(184, 69, 47, 0.75);
+  border-radius: 3px;
+  background: rgba(246, 236, 232, 0.72);
+  box-shadow: 0 1px 3px rgba(34, 37, 42, 0.08);
+  overflow: hidden;
+}
+
+/*
+ * 遮罩块自己就是「字号参照系」：里面的字用 cqw/cqh 跟着框缩放。
+ * 长答案因此先缩字号、再折行，永远不会溢出框外。
+ */
+.tiku-oi-cell,
+.tiku-oi-box {
+  container-type: size;
+}
+
+.tiku-oi-answer {
+  max-width: 100%;
+  max-height: 100%;
+  line-height: 1.25;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.tiku-oi-box.is-dragging {
+  background: rgba(246, 236, 232, 0.92);
+  box-shadow: 0 3px 10px rgba(34, 37, 42, 0.16);
+}
+.tiku-oi-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+  /* 和复习界面同一套规则：字号最多 11px，再被框的宽高压住，长答案自动折行 */
+  font-size: max(9px, min(11px, 24cqw, 36cqh));
+  line-height: 1.3;
+  color: var(--color-accent);
+  text-align: center;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+/* 右下角缩放手柄：只有那一小块能改大小，其余地方都是移动 */
+.tiku-oi-handle {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, rgba(184, 69, 47, 0.55) 50%);
+}
+.tiku-oi-del {
+  position: absolute;
+  right: 1px;
+  top: 0;
+  padding: 0 3px;
+  font-size: 13px;
+  line-height: 14px;
+  color: var(--color-accent);
+  opacity: 0;
+  cursor: pointer;
+  user-select: none;
+}
+.tiku-oi-box:hover .tiku-oi-del {
+  opacity: 1;
+}
+.tiku-oi-input {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 100%;
+  padding: 2px 4px;
+  border: 1px solid rgba(184, 69, 47, 0.5);
+  border-radius: 3px;
+  background: #fff;
+  font-family: inherit;
+  font-size: 11.5px;
+  color: var(--color-ink);
+  outline: none;
+}
+/* 「＋ 遮罩」在图片被选中或鼠标悬停时出现，平时不挡视线 */
+.tiku-oi-add {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  display: none;
+  padding: 1px 6px;
+  border: 1px solid var(--color-line);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.94);
+  font-size: 11px;
+  color: var(--color-ink-soft);
+  cursor: pointer;
+}
+.tiku-image-wrap.is-selected .tiku-oi-add,
+.tiku-image-wrap:hover .tiku-oi-add {
+  display: block;
+}
+.tiku-oi-add:hover {
+  color: var(--color-accent);
+  border-color: rgba(184, 69, 47, 0.4);
+}
+
+/* 填空：编辑时是朱砂色高亮，右上角标组号，方便看「哪几处是一组」 */
+.tiku-cloze {
+  background: var(--color-accent-soft);
+  border-radius: 3px;
+  padding: 0 1px;
+  box-decoration-break: clone;
+}
+.tiku-cloze-gid {
+  margin-left: 1px;
+  font-size: 0.62em;
+  line-height: 1;
+  color: var(--color-accent);
+  user-select: none;
+}
+.tiku-editor .ProseMirror-selectednode {
+  outline: none;
+}
+
+/* ---------------- 复习页的填空遮挡 ---------------- */
+
+/* 留白模式：一条浅色块 + 底线，宽度由被遮的字数决定（见 ContentView 的 Blank）。
+   底色用墨的 5.5%，不用滑记那种浅绿——整页是水墨纸白，跳一块绿会抢注意力，
+   但块状比单划线更容易看出「这里是一整段挖空」。 */
+.tiku-blank {
+  display: inline-block;
+  height: 1.06em;
+  vertical-align: -0.18em;
+  border-bottom: 1.5px solid rgba(34, 37, 42, 0.34);
+  border-radius: 2px;
+  background: rgba(34, 37, 42, 0.075);
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+/* 图片上没揭开的遮罩：磨砂色块盖住图，和正文的留白块同一档深浅 */
+.tiku-oi-cover {
+  background: #e7e3db;
+  border: 1px solid rgba(34, 37, 42, 0.22);
+  box-shadow: 0 1px 2px rgba(34, 37, 42, 0.07) inset;
+}
+
+/* 复习背面刚揭开的填空：从朱砂色块淡到常规底色，指明「刚才遮的就是这块」 */
+.tiku-cloze-in {
+  animation: tiku-cloze-in 280ms ease-out;
+}
+@keyframes tiku-cloze-in {
+  from {
+    background-color: rgba(184, 69, 47, 0.3);
+  }
+  to {
+    background-color: var(--color-accent-soft);
+  }
+}
+
+/* ---------------- 列表预览里的行内公式 ---------------- */
+
+/* 预览是一行文字，公式按行高缩放，别把卡片撑高；\dfrac 这种高式子压到 1.6em 还能看清 */
+.tiku-preview-math {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+.tiku-preview-math svg {
+  max-height: 1.6em;
+  max-width: 12em;
+  width: auto;
+}
+
+/* ---------------- 代码专区 ---------------- */
+
+/* 一块代码 = 上面一条语言栏 + 下面一个 pre。边框与纸色对齐正文里的图片与公式块，
+   不做「终端窗口」那种深色壳子：整页是纸白，跳出一块黑会把注意力全拽走 */
+.tiku-code {
+  margin: 6px 0;
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  background: #f8f6f1;
+  overflow: hidden;
+}
+
+.tiku-code-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 1px 8px;
+  border-bottom: 1px solid #efeae0;
+  background: #f2efe8;
+  font-size: 10.5px;
+  line-height: 1.7;
+  color: var(--color-ink-faint);
+}
+
+.tiku-code-lang {
+  font: inherit;
+  font-size: 11px;
+  color: var(--color-ink-soft);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  outline: none;
+  cursor: pointer;
+}
+.tiku-code-lang-label {
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  color: var(--color-ink-faint);
+}
+
+.tiku-code-hint {
+  margin-left: auto;
+  color: #a9a29a;
+}
+
+.tiku-code-actions {
+  display: flex;
+  gap: 2px;
+  margin-left: auto;
+}
+.tiku-code-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border-radius: 3px;
+  padding: 0 4px;
+  font: inherit;
+  font-size: 10.5px;
+  color: var(--color-ink-faint);
+  transition: background 0.12s, color 0.12s;
+}
+.tiku-code-actions button:hover {
+  background: rgba(0, 0, 0, 0.05);
+  color: var(--color-ink);
+}
+/* 配色开着时用朱砂点一下，和工具条的 is-active 同一个语义 */
+.tiku-code-actions button.is-on {
+  color: var(--color-accent);
+}
+
+.tiku-code-body {
+  margin: 0;
+  padding: 7px 10px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: var(--color-ink);
+  white-space: pre;
+  tab-size: 4;
+  -moz-tab-size: 4;
+}
+.tiku-code-body > code {
+  font: inherit;
+}
+
+/* 编辑器里的空代码块给一句提示；ProseMirror 会给空 textblock 塞一个 trailing break，
+   所以除了 :empty 还要认这个 br */
+.tiku-code-body > code:empty::before,
+.tiku-code-body > code:has(> br.ProseMirror-trailingBreak:only-child)::before {
+  content: "粘贴或输入代码…";
+  color: var(--color-ink-faint);
+}
+
+/* 教材风格配色：关键字蓝、类型青、字符串赭红、数字棕、注释灰绿、函数名紫。
+   取值都比纯色屏幕色降了一档饱和度，压在纸色底上不刺眼 */
+.tiku-code .tok-kw {
+  color: #1a4f8f;
+  font-weight: 600;
+}
+.tiku-code .tok-type {
+  color: #0d6b73;
+}
+.tiku-code .tok-str {
+  color: #9c3d31;
+}
+.tiku-code .tok-num {
+  color: #8a5a2b;
+}
+.tiku-code .tok-com {
+  color: #6d7f63;
+  font-style: italic;
+}
+.tiku-code .tok-fn {
+  color: #7b4a8f;
+}
+.tiku-code .tok-pp {
+  color: #7b4a8f;
+}
+
+/* 配色关掉后连 decoration 都不生成，这一条只防「刚切开关时残留的旧颜色」 */
+html[data-code-color="off"] .tiku-code [class^="tok-"] {
+  color: inherit;
+  font-weight: inherit;
+  font-style: inherit;
+}
+
+/* 编辑器里的代码块：别撑破弹窗，横向自己滚 */
+.tiku-code-edit .tiku-code-body {
+  max-height: 40vh;
+  padding: 6px 10px;
+}
+

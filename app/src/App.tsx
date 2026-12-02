@@ -1,0 +1,1005 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Copy, Eye, FolderPlus, Gauge, Hash, Pencil, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { api } from "./api";
+import type {
+  CardSummary,
+  ConsolidateSettings,
+  DeckNode,
+  DeckStats,
+  NotetypeInfo,
+  QueueMode,
+  ReviewQuota,
+  TagStat,
+  WrongCard,
+} from "./types";
+import { CardList } from "./components/CardList";
+import { CardDetailModal } from "./components/CardDetailModal";
+import { BackupModal } from "./components/BackupModal";
+import { ConfirmDialog, type DialogSpec } from "./components/ConfirmDialog";
+import { ConsolidateScreen } from "./components/ConsolidateScreen";
+import { ContextMenu, type MenuItem } from "./components/ContextMenu";
+import { DeckPicker } from "./components/DeckPicker";
+import { DeckLimitsModal } from "./components/DeckLimitsModal";
+import { NewCardModal } from "./components/NewCardModal";
+import { ReviewScreen } from "./components/ReviewScreen";
+import { Sidebar } from "./components/Sidebar";
+import {
+  loadSettings,
+  saveSettings,
+  todayKey,
+  type BackupSettings,
+} from "./lib/backup";
+import { clearHistory, loadHistory, pushHistory, removeHistory } from "./lib/searchHistory";
+
+type MenuState =
+  | { kind: "deck"; x: number; y: number; deck: DeckNode }
+  | { kind: "card"; x: number; y: number; card: CardSummary }
+  | { kind: "tag"; x: number; y: number; tag: TagStat }
+  | { kind: "blank"; x: number; y: number }
+  | null;
+
+export default function App() {
+  const [decks, setDecks] = useState<DeckNode[]>([]);
+  const [cards, setCards] = useState<CardSummary[]>([]);
+  const [notetypes, setNotetypes] = useState<NotetypeInfo[]>([]);
+  const [stats, setStats] = useState<DeckStats | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
+  const [editingCard, setEditingCard] = useState<CardSummary | null>(null);
+  /** 非 null 表示正在看某张卡的详情（只读） */
+  const [viewCard, setViewCard] = useState<CardSummary | null>(null);
+  const [menu, setMenu] = useState<MenuState>(null);
+  const [dialog, setDialog] = useState<DialogSpec | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  /** 数据面板开关 */
+  const [backupOpen, setBackupOpen] = useState(false);
+  /** 正在改限额的卡组；null = 弹窗关闭 */
+  const [limitsDeck, setLimitsDeck] = useState<DeckNode | null>(null);
+  /** 备份偏好（目录、是否带图、保留份数、每日自动备份） */
+  const [backupCfg, setBackupCfg] = useState<BackupSettings>(() => loadSettings());
+  /** 自动备份要读最新配置，但只该在启动时跑一次，所以走 ref 不进依赖数组 */
+  const backupRef = useRef(backupCfg);
+  useEffect(() => {
+    backupRef.current = backupCfg;
+  }, [backupCfg]);
+
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<CardSummary[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  /** 搜索命中高亮的 token：由后端按 jieba 切好，前端不自己切词 */
+  const [tokens, setTokens] = useState<string[]>([]);
+  /** 最近搜过的词（localStorage，最多 10 条） */
+  const [history, setHistory] = useState<string[]>(() => loadHistory());
+  /** 全库标签清单，侧栏与筛选下拉共用 */
+  const [tags, setTags] = useState<TagStat[]>([]);
+  /** 按标签 / 题型筛（null = 不限），列表与搜索都吃这两个 */
+  const [filterTag, setFilterTag] = useState<string | null>(null);
+  const [filterType, setFilterType] = useState<string | null>(null);
+  const searchSeq = useRef(0);
+  /** 键盘导航高亮的卡片 */
+  const [activeId, setActiveId] = useState<string | null>(null);
+  /** 多选集合；非空即进入批量模式 */
+  const [picked, setPicked] = useState<Set<string>>(() => new Set());
+  /** Shift 区间的锚点 */
+  const [anchorId, setAnchorId] = useState<string | null>(null);
+  const [deckPickerOpen, setDeckPickerOpen] = useState(false);
+
+  /** 今日限额与进度 */
+  const [quota, setQuota] = useState<ReviewQuota | null>(null);
+  /** 错题巩固设置（自动进入 / 连续答对阈值） */
+  const [consolidateCfg, setConsolidateCfg] = useState<ConsolidateSettings>({
+    auto_enter: true,
+    require_streak: 1,
+  });
+  /** 主视图：普通卡片列表 / 错题集 */
+  const [view, setView] = useState<"deck" | "wrong">("deck");
+  const [wrongCards, setWrongCards] = useState<WrongCard[]>([]);
+  /** 非 null 表示正在复习；stage 区分阶段一正常复习与阶段二错题巩固 */
+  const [session, setSession] = useState<{
+    mode: QueueMode;
+    cardId: string | null;
+    stage: "review" | "consolidate";
+  } | null>(null);
+
+  const refreshQuota = useCallback(async (deckId: string | null) => {
+    try {
+      setQuota(await api.reviewQuota(deckId));
+    } catch {
+      // 限额只是界面提示，失败不阻断主流程
+    }
+  }, []);
+
+  const refreshMeta = useCallback(async () => {
+    const [d, s, t] = await Promise.all([api.listDecks(), api.stats(), api.listTags()]);
+    setDecks(d);
+    setStats(s);
+    setTags(t);
+    return d;
+  }, []);
+
+  const refreshCards = useCallback(
+    async (deckId: string | null) => {
+      setLoading(true);
+      try {
+        setCards(await api.listCards(deckId, filterTag, filterType));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [filterTag, filterType],
+  );
+
+  const refreshWrong = useCallback(async (deckId: string | null) => {
+    setLoading(true);
+    try {
+      setWrongCards(await api.listWrongCards(deckId));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  /** 搜索走序号防竞态：慢的旧请求回来时直接丢弃。 */
+  const runSearch = useCallback(
+    async (raw: string) => {
+      const q = raw.trim();
+      if (!q) {
+        setResults(null);
+        setTokens([]);
+        setSearching(false);
+        return;
+      }
+      const seq = ++searchSeq.current;
+      setSearching(true);
+      try {
+        const hit = await api.searchCards(q, {
+          deckId: selected,
+          tag: filterTag,
+          notetypeType: filterType,
+          limit: 200,
+        });
+        if (seq !== searchSeq.current) return;
+        setResults(hit.cards);
+        setTokens(hit.tokens);
+        // 真出了结果才记历史：搜错字、搜索词半成品都不该留下
+        if (hit.cards.length > 0) setHistory((h) => pushHistory(h, q));
+      } catch (e) {
+        if (seq === searchSeq.current) setError(String(e));
+      } finally {
+        if (seq === searchSeq.current) setSearching(false);
+      }
+    },
+    [selected, filterTag, filterType],
+  );
+
+  useEffect(() => {
+    if (!query.trim()) {
+      setResults(null);
+      setTokens([]);
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
+    const timer = setTimeout(() => void runSearch(query), 220);
+    return () => clearTimeout(timer);
+  }, [query, runSearch]);
+
+  // 切卡组、换筛选条件：非搜索态重拉列表（搜索态由上面的 effect 负责）
+  useEffect(() => {
+    if (view !== "deck" || query.trim()) return;
+    void refreshCards(selected);
+  }, [selected, view, query, filterTag, filterType, refreshCards]);
+
+  // 切卡组就刷新今日限额
+  useEffect(() => {
+    void refreshQuota(selected);
+  }, [selected, refreshQuota]);
+
+  /** 当前可见列表刷新：搜索态重跑搜索，否则重拉卡组。 */
+  const refreshList = useCallback(async () => {
+    if (view === "wrong") await refreshWrong(selected);
+    else if (query.trim()) await runSearch(query);
+    else await refreshCards(selected);
+    await refreshQuota(selected);
+  }, [view, query, selected, runSearch, refreshCards, refreshWrong, refreshQuota]);
+
+  /**
+   * 首屏与「恢复备份」之后都用这一套：整个库可能全变了，
+   * 卡组、统计、模板、标签、列表、限额一次拉齐。恢复后当前选中的卡组
+   * 很可能已经不存在，所以列表按全库拉，选中项由调用方置空。
+   */
+  const reloadAll = useCallback(async () => {
+    const [d, s, n, cfg, t] = await Promise.all([
+      api.listDecks(),
+      api.stats(),
+      api.listNotetypes(),
+      api.consolidateSettings(),
+      api.listTags(),
+    ]);
+    setDecks(d);
+    setStats(s);
+    setNotetypes(n);
+    setConsolidateCfg(cfg);
+    // 标签清单也要在首屏就拉一次，否则侧栏标签区要等第一次增删改才出现
+    setTags(t);
+    setCards(await api.listCards(null));
+    setQuota(await api.reviewQuota(null));
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        await reloadAll();
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, [reloadAll]);
+
+  useEffect(() => {
+    if (!hint) return;
+    const t = setTimeout(() => setHint(null), 2400);
+    return () => clearTimeout(t);
+  }, [hint]);
+
+  // 每天首次打开时自动备份一份。
+  //
+  // 只在挂载时跑一次：把 backupCfg 放进依赖数组会导致「在目录框里每敲一个字就备份一次」，
+  // 所以配置从 ref 读，依赖数组留空（长度恒定，也避开 hooks 依赖长度变化的坑）。
+  useEffect(() => {
+    const cfg = backupRef.current;
+    if (!cfg.autoDaily) return;
+    const today = todayKey();
+    if (cfg.lastAutoDate === today) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const dir = cfg.dir.trim() || (await api.defaultBackupDir());
+        if (!alive) return;
+        await api.backupNow(dir, cfg.includeMedia, cfg.keep);
+        if (!alive) return;
+        const next = { ...backupRef.current, lastAutoDate: today };
+        setBackupCfg(next);
+        saveSettings(next);
+        setHint("已自动备份");
+      } catch (e) {
+        // 自动备份失败不该打断使用：提示一下，用户自己去面板里手动备
+        if (alive) setHint(`自动备份失败：${e instanceof Error ? e.message : String(e)}`);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!navOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setNavOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [navOpen]);
+
+  function handleSelect(id: string | null) {
+    setSelected(id);
+    setNavOpen(false);
+    setQuery("");
+    setView("deck");
+  }
+
+  /** 点侧栏标签 = 按它筛；再点一次同一个 = 取消 */
+  function handleSelectTag(tag: string | null) {
+    setFilterTag(tag);
+    setView("deck");
+    setNavOpen(false);
+    setQuery("");
+  }
+
+  /**
+   * 折叠 / 展开：先改本地再发请求——卡组树是纯结构数据，等一次往返会顿一下。
+   * 失败就把库里的状态重新拉回来，别让界面和库各说各话。
+   */
+  async function handleToggleCollapse(deck: DeckNode) {
+    const next = !deck.collapsed;
+    setDecks((ds) => ds.map((d) => (d.id === deck.id ? { ...d, collapsed: next } : d)));
+    try {
+      await api.setDeckCollapsed(deck.id, next);
+    } catch (e) {
+      setError(String(e));
+      await refreshMeta();
+    }
+  }
+
+  /** 切到错题集视图 */
+  async function handleSelectWrong() {
+    setNavOpen(false);
+    setQuery("");
+    setView("wrong");
+    try {
+      await refreshWrong(selected);
+      await refreshQuota(selected);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  /** 退出复习后把列表、限额、统计都刷新一遍 */
+  async function handleExitReview() {
+    setSession(null);
+    try {
+      await Promise.all([refreshList(), refreshMeta()]);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  /** 拖拽排序：只改 sort_key，顺序以数据库为准，回来重拉一次 */
+  async function handleReorder(cardId: string, prevId: string | null, nextId: string | null) {
+    try {
+      await api.reorderCard(cardId, prevId, nextId);
+      await refreshCards(selected);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function handleCreateDeck(name: string) {
+    try {
+      await api.createDeck(name, selected);
+      await refreshMeta();
+      setHint(`已创建卡组「${name}」`);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function handleSubmitCard(
+    notetypeId: string,
+    fields: Record<string, unknown>,
+    config: Record<string, unknown>,
+    tags: string[],
+  ) {
+    if (editingCard) {
+      try {
+        await api.updateCard(editingCard.id, fields, tags, config);
+        // 标签可能改了，侧栏的标签清单要跟着刷新
+        await Promise.all([refreshList(), refreshMeta()]);
+        setHint("卡片已更新");
+      } catch (e) {
+        setError(String(e));
+      }
+      return;
+    }
+    if (!selected) {
+      setHint("先选一个卡组，再建卡片");
+      return;
+    }
+    try {
+      await api.createCard(selected, notetypeId, fields, tags, config);
+      await Promise.all([refreshList(), refreshMeta()]);
+      setHint("卡片已保存");
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  /** 查看界面里点标签上的 × ：直接摘掉，不用进编辑器 */
+  async function handleRemoveTag(card: CardSummary, tag: string) {
+    try {
+      const next = card.tags.filter((t) => t !== tag);
+      await api.updateCard(card.id, card.fields, next, card.config);
+      setViewCard((c) => (c && c.id === card.id ? { ...c, tags: next } : c));
+      await Promise.all([refreshList(), refreshMeta()]);
+      setHint(`已摘掉 #${tag}`);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  function openNewCard() {
+    if (!selected) {
+      setHint("先选一个卡组，再建卡片");
+      return;
+    }
+    setEditingCard(null);
+    setModalOpen(true);
+  }
+
+  function closeCardModal() {
+    setModalOpen(false);
+    setEditingCard(null);
+  }
+
+  // ---- 右键菜单项 ----
+
+  function deckMenuItems(deck: DeckNode): MenuItem[] {
+    return [
+      {
+        label: "新建子卡组",
+        icon: <FolderPlus size={14} strokeWidth={1.7} />,
+        onSelect: () =>
+          setDialog({
+            title: "新建子卡组",
+            description: `将在「${deck.name}」下创建`,
+            input: { value: "", placeholder: "卡组名" },
+            confirmText: "创建",
+            onConfirm: async (name) => {
+              await api.createDeck(name, deck.id);
+              await refreshMeta();
+              setHint(`已创建「${name}」`);
+            },
+          }),
+      },
+      {
+        label: "重命名",
+        icon: <Pencil size={14} strokeWidth={1.7} />,
+        onSelect: () =>
+          setDialog({
+            title: "重命名卡组",
+            input: { value: deck.name },
+            confirmText: "保存",
+            onConfirm: async (name) => {
+              if (name === deck.name) return;
+              await api.renameDeck(deck.id, name);
+              await refreshMeta();
+              setHint("已重命名");
+            },
+          }),
+      },
+      { label: "", separator: true, onSelect: () => {} },
+      {
+        label: "今日限额…",
+        icon: <Gauge size={14} strokeWidth={1.7} />,
+        onSelect: () => setLimitsDeck(deck),
+      },
+      {
+        label: "删除卡组",
+        danger: true,
+        icon: <Trash2 size={14} strokeWidth={1.7} />,
+        onSelect: () =>
+          setDialog({
+            title: "删除卡组",
+            description: `「${deck.name}」连同其子卡组与其中的 ${deck.card_count} 张卡片都会被移除。`,
+            confirmText: "删除",
+            danger: true,
+            onConfirm: async () => {
+              await api.deleteDeck(deck.id);
+              const remaining = await refreshMeta();
+              if (selected && !remaining.some((d) => d.id === selected)) {
+                setSelected(null);
+                await refreshCards(null);
+              }
+              setHint("卡组已删除");
+            },
+          }),
+      },
+    ];
+  }
+
+  function tagMenuItems(t: TagStat): MenuItem[] {
+    return [
+      {
+        label: "只看这个标签",
+        icon: <Hash size={14} strokeWidth={1.7} />,
+        onSelect: () => handleSelectTag(t.tag),
+      },
+      {
+        label: "重命名标签",
+        icon: <Pencil size={14} strokeWidth={1.7} />,
+        onSelect: () =>
+          setDialog({
+            title: "重命名标签",
+            description: `这个标签用在 ${t.count} 张卡上，改名后它们一起变。`,
+            input: { value: t.tag, placeholder: "新标签名" },
+            confirmText: "保存",
+            onConfirm: async (value) => {
+              const next = value.trim().replace(/^#/, "");
+              if (!next || next === t.tag) return;
+              const n = await api.renameTag(t.tag, next);
+              // 正在按旧名筛的话，跟着切到新名，否则筛选条件指向一个不存在的标签
+              if (filterTag === t.tag) setFilterTag(next);
+              await Promise.all([refreshMeta(), refreshList()]);
+              setHint(`已改为 #${next}，影响 ${n} 张卡`);
+            },
+          }),
+      },
+      { label: "", separator: true, onSelect: () => {} },
+      {
+        label: "删除这个标签",
+        danger: true,
+        icon: <Trash2 size={14} strokeWidth={1.7} />,
+        onSelect: () =>
+          setDialog({
+            title: `删除标签 #${t.tag}？`,
+            description: `会从 ${t.count} 张卡上摘掉这个标签，卡片本身不受影响。`,
+            confirmText: "删除",
+            danger: true,
+            onConfirm: async () => {
+              const n = await api.deleteTag(t.tag);
+              if (filterTag === t.tag) setFilterTag(null);
+              await Promise.all([refreshMeta(), refreshList()]);
+              setHint(`已从 ${n} 张卡上摘掉 #${t.tag}`);
+            },
+          }),
+      },
+    ];
+  }
+
+  function cardMenuItems(card: CardSummary): MenuItem[] {
+    return [
+      {
+        label: "查看",
+        icon: <Eye size={14} strokeWidth={1.7} />,
+        onSelect: () => setViewCard(card),
+      },
+      {
+        label: "立即练习",
+        icon: <Play size={14} strokeWidth={1.9} />,
+        onSelect: () => setSession({ mode: "mixed", cardId: card.id, stage: "review" }),
+      },
+      { label: "", separator: true, onSelect: () => {} },
+      {
+        label: "编辑",
+        icon: <Pencil size={14} strokeWidth={1.7} />,
+        onSelect: () => {
+          setEditingCard(card);
+          setModalOpen(true);
+        },
+      },
+      {
+        label: "复制一份",
+        icon: <Copy size={14} strokeWidth={1.7} />,
+        onSelect: async () => {
+          try {
+            await api.duplicateCard(card.id);
+            await Promise.all([refreshList(), refreshMeta()]);
+            setHint("已复制");
+          } catch (e) {
+            setError(String(e));
+          }
+        },
+      },
+      { label: "", separator: true, onSelect: () => {} },
+      {
+        label: "删除卡片",
+        danger: true,
+        icon: <Trash2 size={14} strokeWidth={1.7} />,
+        onSelect: () =>
+          setDialog({
+            title: "删除卡片",
+            description: "删除后这张卡片不再出现，复习记录也会一并移除。",
+            confirmText: "删除",
+            danger: true,
+            onConfirm: async () => {
+              await api.deleteCard(card.id);
+              await Promise.all([refreshList(), refreshMeta()]);
+              setHint("卡片已删除");
+            },
+          }),
+      },
+    ];
+  }
+
+  function blankMenuItems(): MenuItem[] {
+    return [
+      {
+        label: "新建卡片",
+        icon: <Plus size={14} strokeWidth={1.8} />,
+        onSelect: openNewCard,
+      },
+      {
+        label: "刷新列表",
+        icon: <RefreshCw size={14} strokeWidth={1.7} />,
+        onSelect: () => {
+          void refreshList();
+          void refreshMeta();
+        },
+      },
+    ];
+  }
+
+  const deckName = useMemo(
+    () => decks.find((d) => d.id === selected)?.name ?? null,
+    [decks, selected],
+  );
+
+  /** 错题视图下每张卡的错误次数 */
+  const wrongMap = useMemo(() => {
+    const m: Record<string, number> = {};
+    for (const c of wrongCards) m[c.id] = c.wrong_count;
+    return m;
+  }, [wrongCards]);
+
+  /** 当前屏幕上看到的列表，键盘导航按它走 */
+  const visibleCards = useMemo(
+    () => (view === "wrong" ? wrongCards : (results ?? cards)),
+    [view, wrongCards, results, cards],
+  );
+
+  // ---- 多选与批量操作 ----
+
+  const pickedCards = useMemo(
+    () => visibleCards.filter((c) => picked.has(c.id)),
+    [visibleCards, picked],
+  );
+
+  function clearPicked() {
+    setPicked(new Set());
+    setAnchorId(null);
+  }
+
+  /**
+   * 单击带修饰键时改选择集。Shift 走区间：从锚点到当前卡整段，
+   * 加还是减取决于锚点当时的状态，这样「先选中一段再取消一段」都顺手。
+   */
+  function handleToggleSelect(card: CardSummary, shift: boolean) {
+    if (shift && anchorId) {
+      const a = visibleCards.findIndex((c) => c.id === anchorId);
+      const b = visibleCards.findIndex((c) => c.id === card.id);
+      if (a >= 0 && b >= 0) {
+        const [from, to] = a <= b ? [a, b] : [b, a];
+        const add = picked.has(anchorId);
+        setPicked((prev) => {
+          const next = new Set(prev);
+          for (let i = from; i <= to; i += 1) {
+            if (add) next.add(visibleCards[i].id);
+            else next.delete(visibleCards[i].id);
+          }
+          return next;
+        });
+        return;
+      }
+    }
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(card.id)) next.delete(card.id);
+      else next.add(card.id);
+      return next;
+    });
+    setAnchorId(card.id);
+  }
+
+  /** 侧栏拖动换父级 */
+  async function handleMoveDeck(id: string, parentId: string | null) {
+    try {
+      await api.moveDeck(id, parentId);
+      // 落点是收起的组时先展开它：不然刚搬过去的那一行当场消失，像被删了
+      const target = parentId ? decks.find((d) => d.id === parentId) : null;
+      if (target?.collapsed) await api.setDeckCollapsed(target.id, false);
+      await refreshMeta();
+      setHint(parentId ? "已换到该卡组下" : "已移到根目录");
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function handleBatchMove(deckId: string) {
+    const ids = [...picked];
+    setDeckPickerOpen(false);
+    try {
+      const n = await api.moveCards(ids, deckId);
+      clearPicked();
+      await Promise.all([refreshList(), refreshMeta()]);
+      setHint(n > 0 ? `已移动 ${n} 张卡片` : "没有可移动的卡片");
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  function batchAction(action: "move" | "tag" | "delete") {
+    const ids = [...picked];
+    if (ids.length === 0) return;
+
+    if (action === "move") {
+      setDeckPickerOpen(true);
+      return;
+    }
+
+    if (action === "tag") {
+      setDialog({
+        title: "给选中的卡片加标签",
+        description: `共 ${ids.length} 张。多个标签用逗号或空格分开，已经有的不会重复加。`,
+        input: { value: "", placeholder: "如：易错 速算" },
+        confirmText: "加上",
+        onConfirm: async (value) => {
+          const tags = value
+            .split(/[,，\s]+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (tags.length === 0) throw new Error("至少写一个标签");
+          const n = await api.addTags(ids, tags);
+          clearPicked();
+          await Promise.all([refreshList(), refreshMeta()]);
+          setHint(n > 0 ? `已给 ${n} 张卡加上标签` : "这些标签原来就有了");
+        },
+      });
+      return;
+    }
+
+    setDialog({
+      title: `删除选中的 ${ids.length} 张卡片？`,
+      description: "删掉后它们不再出现在列表里，复习记录也一并移除。",
+      confirmText: "删除",
+      danger: true,
+      onConfirm: async () => {
+        const n = await api.deleteCards(ids);
+        clearPicked();
+        await Promise.all([refreshList(), refreshMeta()]);
+        setHint(`已删除 ${n} 张卡片`);
+      },
+    });
+  }
+
+  // 键盘导航：↑↓ 选中、Enter 打开详情、Esc 退出多选。输入框里不抢键，有弹层时不响应
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (session || modalOpen || dialog || menu || viewCard || deckPickerOpen) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
+        return;
+      }
+      if (e.key === "Escape" && picked.size > 0) {
+        e.preventDefault();
+        setPicked(new Set());
+        setAnchorId(null);
+        return;
+      }
+      if (visibleCards.length === 0) return;
+
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const down = e.key === "ArrowDown";
+        const cur = visibleCards.findIndex((c) => c.id === activeId);
+        const next =
+          cur < 0
+            ? down
+              ? 0
+              : visibleCards.length - 1
+            : Math.min(visibleCards.length - 1, Math.max(0, cur + (down ? 1 : -1)));
+        setActiveId(visibleCards[next].id);
+        return;
+      }
+
+      if (e.key === "Enter" && activeId) {
+        const card = visibleCards.find((c) => c.id === activeId);
+        if (!card) return;
+        e.preventDefault();
+        setViewCard(card);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [visibleCards, activeId, session, modalOpen, dialog, menu, viewCard, picked, deckPickerOpen]);
+
+  // 列表换了（切卡组、换搜索词）就清掉高亮与多选，避免指向不存在的卡片
+  useEffect(() => {
+    setActiveId(null);
+    setPicked(new Set());
+    setAnchorId(null);
+  }, [selected, view, query]);
+
+  if (error) {
+    return (
+      <div className="grid h-full place-items-center bg-paper p-6">
+        <div className="max-w-md rounded-lg border border-line bg-surface p-5">
+          <p className="mb-2 text-[13px] font-medium text-accent">启动出错</p>
+          <p className="mb-4 break-all text-[12px] leading-relaxed text-ink-soft">{error}</p>
+          <button
+            onClick={() => window.location.reload()}
+            className="rounded-md bg-ink px-3 py-1.5 text-[12px] text-paper"
+          >
+            重试
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (session) {
+    if (session.stage === "consolidate") {
+      return (
+        <ConsolidateScreen
+          deckId={selected}
+          deckName={deckName}
+          settings={consolidateCfg}
+          onExit={handleExitReview}
+        />
+      );
+    }
+    return (
+      <ReviewScreen
+        deckId={selected}
+        deckName={deckName}
+        mode={session.mode}
+        practiceCardId={session.cardId}
+        autoConsolidate={consolidateCfg.auto_enter}
+        onConsolidate={() =>
+          setSession((s) => (s ? { ...s, stage: "consolidate" } : s))
+        }
+        onExit={handleExitReview}
+      />
+    );
+  }
+
+  return (
+    <div className="flex h-full flex-col bg-paper text-ink min-[900px]:flex-row">
+      {navOpen && (
+        <div
+          onClick={() => setNavOpen(false)}
+          className="fixed inset-0 z-20 bg-ink/25 min-[900px]:hidden"
+        />
+      )}
+
+      <Sidebar
+        decks={decks}
+        stats={stats}
+        selectedId={selected}
+        view={view}
+        wrongCount={quota?.wrong_available ?? 0}
+        open={navOpen}
+        tags={tags}
+        activeTag={filterTag}
+        onSelect={handleSelect}
+        onSelectWrong={handleSelectWrong}
+        onSelectTag={handleSelectTag}
+        onTagContext={(e, tag) => setMenu({ kind: "tag", x: e.clientX, y: e.clientY, tag })}
+        onToggleCollapse={handleToggleCollapse}
+        onCreateDeck={handleCreateDeck}
+        onDeckContext={(e, deck) =>
+          setMenu({ kind: "deck", x: e.clientX, y: e.clientY, deck })
+        }
+        onMoveDeck={handleMoveDeck}
+        onOpenBackup={() => setBackupOpen(true)}
+        onClose={() => setNavOpen(false)}
+      />
+
+      <CardList
+        cards={view === "wrong" ? wrongCards : (results ?? cards)}
+        deckName={deckName}
+        notetypes={notetypes}
+        loading={loading}
+        onNewCard={openNewCard}
+        onOpenNav={() => setNavOpen(true)}
+        onCardContext={(e, card) =>
+          setMenu({ kind: "card", x: e.clientX, y: e.clientY, card })
+        }
+        onCardOpen={setViewCard}
+        onBlankContext={(e) =>
+          setMenu({ kind: "blank", x: e.clientX, y: e.clientY })
+        }
+        query={query}
+        onQueryChange={setQuery}
+        tokens={tokens}
+        history={history}
+        onPickHistory={(q) => setQuery(q)}
+        onRemoveHistory={(q) => setHistory((h) => removeHistory(h, q))}
+        onClearHistory={() => setHistory(clearHistory())}
+        filterTag={filterTag}
+        filterType={filterType}
+        onFilterTag={setFilterTag}
+        onFilterType={setFilterType}
+        tags={tags}
+        searching={searching}
+        quota={quota}
+        onStartReview={() => setSession({ mode: "mixed", cardId: null, stage: "review" })}
+        variant={view}
+        wrongCounts={wrongMap}
+        wrongTotal={quota?.wrong_available ?? 0}
+        onStartConsolidate={() =>
+          setSession({ mode: "mixed", cardId: null, stage: "consolidate" })
+        }
+        reorderable={
+          view === "deck" && !!selected && !query.trim() && !loading && picked.size === 0
+        }
+        onReorder={handleReorder}
+        activeId={activeId}
+        selected={picked}
+        onToggleSelect={handleToggleSelect}
+        onClearSelection={clearPicked}
+        onBatchAction={batchAction}
+      />
+
+      <NewCardModal
+        open={modalOpen}
+        notetypes={notetypes}
+        deckName={deckName}
+        editing={editingCard}
+        onClose={closeCardModal}
+        onSubmit={handleSubmitCard}
+      />
+
+      <CardDetailModal
+        card={viewCard}
+        notetypes={notetypes}
+        onClose={() => setViewCard(null)}
+        onEdit={(card) => {
+          setViewCard(null);
+          setEditingCard(card);
+          setModalOpen(true);
+        }}
+        onPractice={(card) => {
+          setViewCard(null);
+          setSession({ mode: "mixed", cardId: card.id, stage: "review" });
+        }}
+        onRemoveTag={handleRemoveTag}
+      />
+
+      <BackupModal
+        open={backupOpen}
+        settings={backupCfg}
+        deckId={selected}
+        deckName={deckName}
+        notetypes={notetypes}
+        tags={tags}
+        pickedIds={[...picked]}
+        onChange={setBackupCfg}
+        onRestored={() => {
+          setSelected(null);
+          setQuery("");
+          setResults(null);
+          setTokens([]);
+          setPicked(new Set());
+          setViewCard(null);
+          setView("deck");
+          void reloadAll().catch((e) => setError(String(e)));
+        }}
+        onClose={() => setBackupOpen(false)}
+      />
+
+      <DeckLimitsModal
+        deck={limitsDeck}
+        onClose={() => setLimitsDeck(null)}
+        onSaved={() => {
+          void refreshMeta();
+          void refreshQuota(selected);
+          setHint("已保存限额");
+        }}
+      />
+
+      {menu && (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          items={
+            menu.kind === "deck"
+              ? deckMenuItems(menu.deck)
+              : menu.kind === "card"
+                ? cardMenuItems(menu.card)
+                : menu.kind === "tag"
+                  ? tagMenuItems(menu.tag)
+                  : blankMenuItems()
+          }
+          onClose={() => setMenu(null)}
+        />
+      )}
+
+      <DeckPicker
+        open={deckPickerOpen}
+        decks={decks}
+        count={picked.size}
+        fromDeckId={
+          pickedCards.length > 0 &&
+          pickedCards.every((c) => c.deck_id === pickedCards[0].deck_id)
+            ? pickedCards[0].deck_id
+            : null
+        }
+        onPick={handleBatchMove}
+        onClose={() => setDeckPickerOpen(false)}
+      />
+
+      <ConfirmDialog spec={dialog} onClose={() => setDialog(null)} />
+
+      {hint && (
+        <div className="pointer-events-none fixed bottom-5 left-1/2 -translate-x-1/2 rounded-full bg-ink px-3.5 py-1.5 text-[12px] text-paper shadow-lg">
+          {hint}
+        </div>
+      )}
+    </div>
+  );
+}

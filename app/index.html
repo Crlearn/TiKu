@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tauri + React + Typescript</title>
+  </head>
+
+  <body>
+    <div id="root"></div>
+    <script>
+      // mathjax-full 3.2.x 的 components/version.js 在模块初始化时执行
+      // eval('require') 去读 package.json；WebView 里没有 require，直接抛
+      // ReferenceError，整个应用白屏。它只在全局已定义 PACKAGE_VERSION 时
+      // 才跳过那段 IIFE，所以这里先补上（版本号与 package.json 保持一致）。
+      window.PACKAGE_VERSION = "3.2.1";
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

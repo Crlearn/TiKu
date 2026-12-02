@@ -1,0 +1,104 @@
+mod backup;
+mod baidu;
+mod commands;
+mod consolidate;
+mod content;
+mod db;
+mod media;
+mod render;
+mod review;
+mod search;
+mod srs;
+mod webdav;
+
+use std::path::PathBuf;
+use tauri::Manager;
+
+/// 数据目录。
+///
+/// 不用 Tauri 默认的 AppData：这是自用工具，代码和资料都在 D 盘，数据跟着走
+/// 备份时整个 TiKu 文件夹复制即可。优先级：
+///   1. 环境变量 TIKU_DATA_DIR（将来若分发，或需要临时切换数据目录时用）
+///   2. 固定路径 D:\Develop\TiKu\data
+pub(crate) fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("TIKU_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from(r"D:\Develop\TiKu\data")
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let path = data_dir().join("tiku.db");
+            let database = db::Db::open(&path)?;
+            app.manage(database);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::list_decks,
+            commands::create_deck,
+            commands::rename_deck,
+            commands::delete_deck,
+            commands::move_deck,
+            commands::set_deck_collapsed,
+            commands::list_cards,
+            commands::create_card,
+            commands::update_card,
+            commands::delete_card,
+            commands::delete_cards,
+            commands::move_cards,
+            commands::add_tags,
+            commands::list_tags,
+            commands::rename_tag,
+            commands::delete_tag,
+            commands::duplicate_card,
+            commands::reorder_card,
+            commands::list_notetypes,
+            commands::deck_stats,
+            commands::search_cards,
+            commands::review_quota,
+            commands::deck_limits,
+            commands::set_deck_limits,
+            commands::review_queue,
+            commands::practice_queue,
+            commands::review_preview,
+            commands::grade_review,
+            commands::consolidate_queue,
+            commands::consolidate_result,
+            commands::consolidate_settings,
+            commands::list_wrong_cards,
+            commands::render_formula_png,
+            commands::save_media,
+            commands::read_media,
+            commands::default_backup_dir,
+            commands::detect_sync_dirs,
+            commands::backup_now,
+            commands::list_backups,
+            commands::export_data,
+            commands::restore_backup,
+            commands::open_folder,
+            commands::cloud_config,
+            commands::cloud_save_config,
+            commands::cloud_test,
+            commands::cloud_upload,
+            commands::cloud_list,
+            commands::cloud_download,
+            commands::cloud_delete,
+            commands::baidu_status,
+            commands::baidu_authorize_url,
+            commands::baidu_open_authorize,
+            commands::baidu_exchange_code,
+            commands::baidu_logout,
+            commands::baidu_set_remote_dir,
+            commands::baidu_test,
+            commands::baidu_upload,
+            commands::baidu_list,
+            commands::baidu_download,
+            commands::baidu_delete,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

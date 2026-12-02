@@ -1,0 +1,47 @@
+[package]
+name = "app"
+version = "0.1.0"
+description = "A Tauri App"
+authors = ["you"]
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+thiserror = "2.0.21"
+fractional_index = { version = "2.0.2", default-features = false }
+jieba-rs = "0.11.0"
+resvg = "0.50.0"
+# WebDAV 客户端：阻塞式 + rustls。
+# 用 2.x 而不是 3.x：3 的协议层只放行标准方法，PROPFIND / MKCOL 会报
+# `MethodVersionMismatch`；2.x 的 request(method, url) 允许任意方法。
+ureq = "2"
+# 备份打包成一个 zip 再上传：网盘上一份备份就是一个文件，手机端也能直接下载
+zip = "2"
+# 百度网盘分片上传：每 4 MB 一个分片，block_list 里要放各分片的 MD5
+md-5 = "0.10"
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

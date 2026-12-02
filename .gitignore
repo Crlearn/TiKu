@@ -1,0 +1,20 @@
+# 依赖与构建产物
+app/node_modules/
+app/dist/
+app/src-tauri/target/
+
+# 数据与凭据（含 tiku.db / media / cloud.json / baidu*.json）
+data/
+
+# 验证脚本的截图与中间产物
+app/_verify/*.png
+app/_verify/*.json
+app/_verify/*.log
+
+# 工作区记忆（个人偏好与路径，不进仓库）
+.workbuddy/
+
+# 系统垃圾
+Thumbs.db
+.DS_Store
+*.log

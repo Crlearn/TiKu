@@ -1,0 +1,631 @@
+use crate::consolidate;
+use crate::db::{self, CardSummary, Db, DeckNode, DeckStats, NotetypeInfo};
+use crate::review;
+use crate::search;
+use crate::srs;
+use tauri::State;
+
+fn lock<'a>(
+    db: &'a State<'_, Db>,
+) -> Result<std::sync::MutexGuard<'a, rusqlite::Connection>, String> {
+    db.0.lock().map_err(|e| format!("db lock failed: {e}"))
+}
+
+#[tauri::command]
+pub fn list_decks(db: State<Db>) -> Result<Vec<DeckNode>, String> {
+    let conn = lock(&db)?;
+    db::list_decks(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_deck(
+    db: State<Db>,
+    name: String,
+    parent_id: Option<String>,
+) -> Result<DeckNode, String> {
+    let conn = lock(&db)?;
+    db::create_deck(&conn, &name, parent_id.as_deref()).map_err(|e| e.to_string())
+}
+
+/// 卡片列表。`tag` / `notetype_type` 为筛选条件（null = 不限）。
+#[tauri::command]
+pub fn list_cards(
+    db: State<Db>,
+    deck_id: Option<String>,
+    tag: Option<String>,
+    notetype_type: Option<String>,
+) -> Result<Vec<CardSummary>, String> {
+    let conn = lock(&db)?;
+    let filter = db::CardFilter {
+        deck_id,
+        tag,
+        notetype_type,
+    };
+    db::list_cards_filtered(&conn, &filter).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_card(
+    db: State<Db>,
+    deck_id: String,
+    notetype_id: String,
+    fields: serde_json::Value,
+    tags: Vec<String>,
+    config: serde_json::Value,
+) -> Result<String, String> {
+    let conn = lock(&db)?;
+    db::create_card_with_config(&conn, &deck_id, &notetype_id, fields, tags, config)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_notetypes(db: State<Db>) -> Result<Vec<NotetypeInfo>, String> {
+    let conn = lock(&db)?;
+    db::list_notetypes(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn deck_stats(db: State<Db>) -> Result<DeckStats, String> {
+    let conn = lock(&db)?;
+    db::deck_stats(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rename_deck(db: State<Db>, id: String, name: String) -> Result<(), String> {
+    let conn = lock(&db)?;
+    db::rename_deck(&conn, &id, &name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_deck(db: State<Db>, id: String) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::delete_deck(&conn, &id).map_err(|e| e.to_string())
+}
+
+/// 换父级：`parent_id` 为 null 表示移到根。追加到新父级末尾。
+#[tauri::command]
+pub fn move_deck(db: State<Db>, id: String, parent_id: Option<String>) -> Result<(), String> {
+    let conn = lock(&db)?;
+    db::move_deck(&conn, &id, parent_id.as_deref()).map_err(|e| e.to_string())
+}
+
+/// 折叠/展开卡组。界面状态但存在库里：换机器后「哪些组是收起的」跟着走。
+#[tauri::command]
+pub fn set_deck_collapsed(db: State<Db>, id: String, collapsed: bool) -> Result<(), String> {
+    let conn = lock(&db)?;
+    db::set_deck_collapsed(&conn, &id, collapsed).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn update_card(
+    db: State<Db>,
+    id: String,
+    fields: serde_json::Value,
+    tags: Vec<String>,
+    config: serde_json::Value,
+) -> Result<(), String> {
+    let conn = lock(&db)?;
+    db::update_card_with_config(&conn, &id, fields, tags, config).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_card(db: State<Db>, id: String) -> Result<(), String> {
+    let conn = lock(&db)?;
+    db::delete_card(&conn, &id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_cards(db: State<Db>, ids: Vec<String>) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::delete_cards(&conn, &ids).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn move_cards(db: State<Db>, ids: Vec<String>, deck_id: String) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::move_cards(&conn, &ids, &deck_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn add_tags(db: State<Db>, ids: Vec<String>, tags: Vec<String>) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::add_tags(&conn, &ids, &tags).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn duplicate_card(db: State<Db>, id: String) -> Result<String, String> {
+    let conn = lock(&db)?;
+    db::duplicate_card(&conn, &id).map_err(|e| e.to_string())
+}
+
+/// 卡片拖拽排序：插到 prev 之后、next 之前（两个邻居都基于「已移除拖拽项」的列表）
+#[tauri::command]
+pub fn reorder_card(
+    db: State<Db>,
+    card_id: String,
+    prev_id: Option<String>,
+    next_id: Option<String>,
+) -> Result<String, String> {
+    let conn = lock(&db)?;
+    db::reorder_card(&conn, &card_id, prev_id.as_deref(), next_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// 全文搜索。`deck_id` 为 None 时全库检索；`tag` / `notetype_type` 可再收窄。
+/// 返回命中的卡片与实际参与匹配的 token（界面拿后者做高亮）。
+#[tauri::command]
+pub fn search_cards(
+    db: State<Db>,
+    query: String,
+    deck_id: Option<String>,
+    tag: Option<String>,
+    notetype_type: Option<String>,
+    limit: Option<i64>,
+) -> Result<search::SearchResult, String> {
+    let conn = lock(&db)?;
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(search::SearchResult::default());
+    }
+    let filter = db::CardFilter {
+        deck_id,
+        tag,
+        notetype_type,
+    };
+    search::search(&conn, query, &filter, limit.unwrap_or(200)).map_err(|e| e.to_string())
+}
+
+/// 全库标签清单（含使用次数），按次数降序。
+#[tauri::command]
+pub fn list_tags(db: State<Db>) -> Result<Vec<db::TagStat>, String> {
+    let conn = lock(&db)?;
+    db::list_tags(&conn).map_err(|e| e.to_string())
+}
+
+/// 标签改名：逐张卡替换，同名合并。返回被改动的卡片数。
+#[tauri::command]
+pub fn rename_tag(db: State<Db>, old: String, new: String) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::rename_tag(&conn, &old, &new).map_err(|e| e.to_string())
+}
+
+/// 删除一个标签（从所有卡上摘掉）。返回被改动的卡片数。
+#[tauri::command]
+pub fn delete_tag(db: State<Db>, tag: String) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::delete_tag(&conn, &tag).map_err(|e| e.to_string())
+}
+
+// ---------------- 复习引擎 ----------------
+
+/// 今日限额与进度。`deck_id` 为 None 时统计全库。
+#[tauri::command]
+pub fn review_quota(db: State<Db>, deck_id: Option<String>) -> Result<review::Quota, String> {
+    let conn = lock(&db)?;
+    review::quota(&conn, deck_id.as_deref()).map_err(|e| e.to_string())
+}
+
+/// 限额的生效值与来历。界面要显示「当前生效 20 · 继承自「资料分析」」，
+/// 只给数字的话用户分不清是自己设的还是上级压下来的。
+#[derive(serde::Serialize)]
+pub struct LimitInfo {
+    pub value: i64,
+    /// self / inherited / global
+    pub source: &'static str,
+    pub deck_name: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct DeckLimits {
+    pub new: LimitInfo,
+    pub review: LimitInfo,
+    /// 本卡组自己设的原始值，None = 没设、跟随上级
+    pub own_new: Option<i64>,
+    pub own_review: Option<i64>,
+}
+
+#[tauri::command]
+pub fn deck_limits(db: State<Db>, deck_id: String) -> Result<DeckLimits, String> {
+    let conn = lock(&db)?;
+    let own: (Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT daily_new_limit, daily_review_limit FROM deck WHERE id = ?1 AND deleted = 0",
+            rusqlite::params![deck_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| "卡组不存在".to_string())?;
+    let (nv, ns, nn) =
+        review::resolve_limit_source(&conn, Some(&deck_id), review::LimitKind::New)
+            .map_err(|e| e.to_string())?;
+    let (rv, rs, rn) =
+        review::resolve_limit_source(&conn, Some(&deck_id), review::LimitKind::Review)
+            .map_err(|e| e.to_string())?;
+    Ok(DeckLimits {
+        new: LimitInfo { value: nv, source: ns, deck_name: nn },
+        review: LimitInfo { value: rv, source: rs, deck_name: rn },
+        own_new: own.0,
+        own_review: own.1,
+    })
+}
+
+/// 写限额；传 None 表示清空该字段 = 跟随上级。
+#[tauri::command]
+pub fn set_deck_limits(
+    db: State<Db>,
+    deck_id: String,
+    new_limit: Option<i64>,
+    review_limit: Option<i64>,
+) -> Result<(), String> {
+    // 负数会让队列算出来是 0，看着像「今天没卡」；直接拒掉比静默截断好
+    for v in [new_limit, review_limit].into_iter().flatten() {
+        if v < 0 {
+            return Err("限额不能是负数".into());
+        }
+    }
+    let conn = lock(&db)?;
+    let n = conn
+        .execute(
+            "UPDATE deck SET daily_new_limit = ?2, daily_review_limit = ?3, updated_at = ?4
+             WHERE id = ?1 AND deleted = 0",
+            rusqlite::params![deck_id, new_limit, review_limit, db::now_ms()],
+        )
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("卡组不存在".into());
+    }
+    Ok(())
+}
+
+/// 构建复习队列。mode: new / review / mixed
+#[tauri::command]
+pub fn review_queue(
+    db: State<Db>,
+    deck_id: Option<String>,
+    mode: String,
+) -> Result<Vec<review::QueueItem>, String> {
+    let mode = match mode.as_str() {
+        "new" => review::QueueMode::New,
+        "review" => review::QueueMode::Review,
+        "mixed" => review::QueueMode::Mixed,
+        other => return Err(format!("未知队列模式: {other}")),
+    };
+    let conn = lock(&db)?;
+    review::build_queue(&conn, deck_id.as_deref(), mode).map_err(|e| e.to_string())
+}
+
+/// 右键「立即练习」：无视限额与到期日
+#[tauri::command]
+pub fn practice_queue(db: State<Db>, card_id: String) -> Result<Vec<review::QueueItem>, String> {
+    let conn = lock(&db)?;
+    review::build_practice_queue(&conn, &card_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn review_preview(
+    db: State<Db>,
+    card_id: String,
+    cloze_gid: Option<i64>,
+) -> Result<review::GradePreview, String> {
+    let conn = lock(&db)?;
+    review::preview(&conn, &card_id, cloze_gid.unwrap_or(-1)).map_err(|e| e.to_string())
+}
+
+/// 提交评分。rating: again / hard / good
+#[tauri::command]
+pub fn grade_review(
+    db: State<Db>,
+    card_id: String,
+    cloze_gid: Option<i64>,
+    rating: String,
+    duration_ms: Option<i64>,
+) -> Result<review::GradeOutcome, String> {
+    let rating = srs::Rating::parse(&rating).ok_or_else(|| format!("未知评分: {rating}"))?;
+    let conn = lock(&db)?;
+    review::grade(
+        &conn,
+        &card_id,
+        cloze_gid.unwrap_or(-1),
+        rating,
+        duration_ms.unwrap_or(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+// ---------------- 错题巩固 ----------------
+
+/// 错题巩固队列：只含 wrong_count > 0 的复习单元，按错误次数降序。
+#[tauri::command]
+pub fn consolidate_queue(
+    db: State<Db>,
+    deck_id: Option<String>,
+) -> Result<Vec<consolidate::ConsolidateItem>, String> {
+    let conn = lock(&db)?;
+    consolidate::build_queue(&conn, deck_id.as_deref()).map_err(|e| e.to_string())
+}
+
+/// 记一次巩固结果。correct = true 才消减 wrong_count，答错不改任何数据。
+#[tauri::command]
+pub fn consolidate_result(
+    db: State<Db>,
+    card_id: String,
+    cloze_gid: Option<i64>,
+    correct: bool,
+) -> Result<i64, String> {
+    let conn = lock(&db)?;
+    consolidate::apply_result(&conn, &card_id, cloze_gid.unwrap_or(-1), correct)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn consolidate_settings(db: State<Db>) -> Result<consolidate::Settings, String> {
+    let conn = lock(&db)?;
+    consolidate::settings(&conn).map_err(|e| e.to_string())
+}
+
+/// 错题集列表：仍有错题的卡片，一张一行。
+#[tauri::command]
+pub fn list_wrong_cards(
+    db: State<Db>,
+    deck_id: Option<String>,
+) -> Result<Vec<consolidate::WrongCard>, String> {
+    let conn = lock(&db)?;
+    consolidate::list_wrong_cards(&conn, deck_id.as_deref()).map_err(|e| e.to_string())
+}
+
+/// 公式 SVG → PNG。返回二进制，前端按 ArrayBuffer 接收，省掉 base64 的 33% 膨胀。
+#[tauri::command]
+pub fn render_formula_png(
+    svg: String,
+    scale: Option<f32>,
+    white_bg: Option<bool>,
+) -> Result<tauri::ipc::Response, String> {
+    let background = if white_bg.unwrap_or(true) {
+        Some([255, 255, 255])
+    } else {
+        None
+    };
+    let out = crate::render::svg_to_png(&svg, scale.unwrap_or(2.0), background)?;
+    Ok(tauri::ipc::Response::new(out.png))
+}
+
+/// 收一张图片，落进 `<data>/media`，返回卡片里引用的 id。
+///
+/// 走 **raw 通道**：前端 `invoke("save_media", bytes)` 把整块字节当请求体直接发过来
+/// （`Content-Type: application/octet-stream`），后端按 [`tauri::ipc::InvokeBody::Raw`] 收。
+///
+/// 早先写的是 `save_media(data: Vec<u8>)` + `invoke(..., { data: bytes })`，
+/// 那会走 JSON 通道：`Uint8Array` 被展开成 `[137,80,78,71,...]` 这样的数字数组，
+/// 每个字节摊成 4 个字符左右，10 MB 图片的请求体涨到 40 MB 量级，
+/// 序列化、跨进程拷贝、反序列化三处各吃一遍内存，耗时也从毫秒级涨到秒级。
+/// raw 通道是原样传输，字节数一比一（`docs/PERF.md` 有实测）。
+#[tauri::command]
+pub fn save_media(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("save_media 只收原始字节：invoke 时直接把 Uint8Array 当参数传，不要再包一层对象".into());
+    };
+    crate::media::save_bytes(&crate::media::media_dir(), bytes)
+}
+
+/// 按 id 读图片字节。同样走二进制通道，不走 base64。
+#[tauri::command]
+pub fn read_media(id: String) -> Result<tauri::ipc::Response, String> {
+    crate::media::read_bytes(&crate::media::media_dir(), &id).map(tauri::ipc::Response::new)
+}
+
+// ---------------- 数据出口：备份与导出 ----------------
+
+/// 默认备份目录：`<data>/backups`（跟着数据库走，整个 TiKu 文件夹拷走就全带上了）
+#[tauri::command]
+pub fn default_backup_dir() -> String {
+    crate::data_dir()
+        .join("backups")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// 本机已存在的网盘同步目录，界面上一键填入用。
+#[tauri::command]
+pub fn detect_sync_dirs() -> Vec<crate::backup::SyncDir> {
+    crate::backup::detect_sync_dirs()
+}
+
+/// 整库备份到 `dir` 下的新文件夹，返回快照信息与被清掉的旧备份。
+#[tauri::command]
+pub fn backup_now(
+    db: State<Db>,
+    dir: String,
+    include_media: bool,
+    keep: usize,
+) -> Result<crate::backup::BackupResult, String> {
+    let conn = lock(&db)?;
+    crate::backup::backup_now(&conn, std::path::Path::new(&dir), include_media, keep)
+}
+
+#[tauri::command]
+pub fn list_backups(dir: String) -> Vec<crate::backup::BackupEntry> {
+    crate::backup::list_backups(std::path::Path::new(&dir))
+}
+
+/// 导出到 `<dir>/导出/tiku-<时间戳>.<csv|json>`。范围、筛选、列都由 `options` 决定。
+///
+/// 文件名由后端生成：时间戳要跟备份保持同一种格式，放前端还得自己拼日期。
+#[tauri::command]
+pub fn export_data(
+    db: State<Db>,
+    dir: String,
+    format: String,
+    options: crate::backup::ExportOptions,
+) -> Result<crate::backup::ExportResult, String> {
+    let conn = lock(&db)?;
+    let stamp: String = conn
+        .query_row(
+            "SELECT strftime('%Y%m%d-%H%M%S', 'now', 'localtime')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "export".to_string());
+    let out_dir = std::path::Path::new(&dir).join("导出");
+    let ext = match format.as_str() {
+        "csv" => "csv",
+        "json" => "json",
+        other => return Err(format!("不支持的导出格式：{other}")),
+    };
+    let path = out_dir.join(format!("tiku-{stamp}.{ext}"));
+    match ext {
+        "csv" => crate::backup::export_csv(&conn, &path, &options),
+        _ => crate::backup::export_json(&conn, &path, &options),
+    }
+}
+
+/// 在系统文件管理器里打开一个目录/文件。
+///
+/// 走 opener 插件的 **Rust API** 而不是前端的 `openPath`：
+/// 前端那条路要额外开 capability 权限，这里只从自己的界面调，没必要放宽 IPC 面。
+/// 用一份备份文件夹覆盖当前库。会先把当前库快照到 `data/backups/恢复前-…`，
+/// 恢复错了还能再换回来。
+#[tauri::command]
+pub fn restore_backup(
+    db: State<Db>,
+    path: String,
+) -> Result<crate::backup::RestoreResult, String> {
+    let mut conn = lock(&db)?;
+    let data = crate::data_dir();
+    crate::backup::restore_from(
+        &mut conn,
+        &data.join("tiku.db"),
+        std::path::Path::new(&path),
+        &data.join("backups"),
+        &crate::media::media_dir(),
+    )
+}
+
+#[tauri::command]
+pub fn open_folder(path: String) -> Result<(), String> {
+    tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| e.to_string())
+}
+
+// ---------------- 云同步（WebDAV） ----------------
+//
+// 这几个命令走网络，写成 async 让 Tauri 丢到异步运行时上跑，
+// 不要占主线程——否则 30 秒超时期间整个界面卡死。
+
+/// 读已保存的云端配置（没有就是 None）。
+#[tauri::command]
+pub fn cloud_config() -> Option<crate::webdav::CloudConfig> {
+    crate::webdav::load_config()
+}
+
+#[tauri::command]
+pub fn cloud_save_config(config: crate::webdav::CloudConfig) -> Result<(), String> {
+    crate::webdav::save_config(&config)
+}
+
+/// 测试连接：PROPFIND 远端目录，验证地址 + 账号 + 应用密码。
+#[tauri::command]
+pub async fn cloud_test(config: crate::webdav::CloudConfig) -> Result<String, String> {
+    crate::webdav::test(&config)
+}
+
+/// 把某份备份打包成 zip 传到远端目录；`keep` 是传完后远端保留几份（0 = 不清理）。
+#[tauri::command]
+pub async fn cloud_upload(
+    config: crate::webdav::CloudConfig,
+    backup_path: String,
+    keep: u32,
+) -> Result<crate::webdav::UploadResult, String> {
+    crate::webdav::upload(&config, std::path::Path::new(&backup_path), keep as usize)
+}
+
+/// 手动删掉远端的一个备份包。
+#[tauri::command]
+pub async fn cloud_delete(config: crate::webdav::CloudConfig, name: String) -> Result<(), String> {
+    crate::webdav::delete(&config, &name)
+}
+
+#[tauri::command]
+pub async fn cloud_list(
+    config: crate::webdav::CloudConfig,
+) -> Result<Vec<crate::webdav::CloudFile>, String> {
+    crate::webdav::list(&config)
+}
+
+/// 下载远端的一个备份包到本地目录，返回落盘路径。
+#[tauri::command]
+pub async fn cloud_download(
+    config: crate::webdav::CloudConfig,
+    name: String,
+    dest_dir: String,
+) -> Result<String, String> {
+    crate::webdav::download(&config, &name, std::path::Path::new(&dest_dir))
+}
+
+// ---------------- 云同步（百度网盘） ----------------
+//
+// 和上面那组是同一个用途，只是通道不同。凭据不在前端传：百度那套要 AppKey / SecretKey，
+// 让它们在 IPC 里来回跑没有意义，统一放后端 `data/baidu.json` 读。
+
+/// 当前登录态（不发网络请求，界面初始化时用）。
+#[tauri::command]
+pub fn baidu_status() -> crate::baidu::BaiduStatus {
+    crate::baidu::current_status()
+}
+
+/// 授权页地址，前端拿去用系统浏览器打开。
+#[tauri::command]
+pub fn baidu_authorize_url() -> Result<String, String> {
+    crate::baidu::authorize_url()
+}
+
+/// 直接拉起系统浏览器打开授权页，同时把地址回给界面（用户可以复制备用）。
+/// 走 opener 的 Rust API，和 `open_folder` 一样，不必为前端单开权限。
+#[tauri::command]
+pub fn baidu_open_authorize() -> Result<String, String> {
+    let url = crate::baidu::authorize_url()?;
+    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| e.to_string())?;
+    Ok(url)
+}
+
+/// 用户把授权页上的 code 粘回来，换 token 落盘。
+#[tauri::command]
+pub async fn baidu_exchange_code(code: String) -> Result<crate::baidu::BaiduStatus, String> {
+    crate::baidu::exchange_code(&code)
+}
+
+#[tauri::command]
+pub fn baidu_logout() {
+    crate::baidu::clear_token();
+}
+
+#[tauri::command]
+pub fn baidu_set_remote_dir(dir: String) -> Result<String, String> {
+    crate::baidu::set_remote_dir(&dir)
+}
+
+/// 测试连接：真的拉一次用户信息 + 容量。
+#[tauri::command]
+pub async fn baidu_test() -> Result<String, String> {
+    crate::baidu::test()
+}
+
+#[tauri::command]
+pub async fn baidu_upload(
+    backup_path: String,
+    keep: u32,
+) -> Result<crate::webdav::UploadResult, String> {
+    crate::baidu::upload(std::path::Path::new(&backup_path), keep as usize)
+}
+
+#[tauri::command]
+pub async fn baidu_delete(name: String) -> Result<(), String> {
+    crate::baidu::delete(&name)
+}
+
+#[tauri::command]
+pub async fn baidu_list() -> Result<Vec<crate::webdav::CloudFile>, String> {
+    crate::baidu::list()
+}
+
+#[tauri::command]
+pub async fn baidu_download(name: String, dest_dir: String) -> Result<String, String> {
+    crate::baidu::download(&name, std::path::Path::new(&dest_dir))
+}

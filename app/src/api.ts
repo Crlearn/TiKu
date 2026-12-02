@@ -1,0 +1,184 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  BaiduStatus,
+  BackupEntry,
+  BackupResult,
+  CardSummary,
+  CloudConfig,
+  CloudFile,
+  ConsolidateItem,
+  ConsolidateSettings,
+  DeckNode,
+  DeckLimits,
+  DeckStats,
+  ExportOptions,
+  ExportResult,
+  GradeOutcome,
+  GradePreview,
+  NotetypeInfo,
+  QueueItem,
+  QueueMode,
+  Rating,
+  RestoreResult,
+  ReviewQuota,
+  SearchResult,
+  SyncDir,
+  TagStat,
+  UploadResult,
+  WrongCard,
+} from "./types";
+
+export const api = {
+  listDecks: () => invoke<DeckNode[]>("list_decks"),
+  createDeck: (name: string, parentId?: string | null) =>
+    invoke<DeckNode>("create_deck", { name, parentId: parentId ?? null }),
+  renameDeck: (id: string, name: string) => invoke<void>("rename_deck", { id, name }),
+  deleteDeck: (id: string) => invoke<number>("delete_deck", { id }),
+  /** 换父级：parentId 为 null = 移到根，追加到新父级末尾 */
+  moveDeck: (id: string, parentId: string | null) =>
+    invoke<void>("move_deck", { id, parentId }),
+  /** 折叠 / 展开（存进 deck.collapsed，不是纯界面状态） */
+  setDeckCollapsed: (id: string, collapsed: boolean) =>
+    invoke<void>("set_deck_collapsed", { id, collapsed }),
+
+  /** 列表。tag / notetypeType 为筛选条件，null = 不限 */
+  listCards: (deckId?: string | null, tag?: string | null, notetypeType?: string | null) =>
+    invoke<CardSummary[]>("list_cards", {
+      deckId: deckId ?? null,
+      tag: tag ?? null,
+      notetypeType: notetypeType ?? null,
+    }),
+  createCard: (
+    deckId: string,
+    notetypeId: string,
+    fields: Record<string, unknown>,
+    tags: string[] = [],
+    config: Record<string, unknown> = {},
+  ) => invoke<string>("create_card", { deckId, notetypeId, fields, tags, config }),
+  updateCard: (
+    id: string,
+    fields: Record<string, unknown>,
+    tags: string[] = [],
+    config: Record<string, unknown> = {},
+  ) => invoke<void>("update_card", { id, fields, tags, config }),
+  deleteCard: (id: string) => invoke<void>("delete_card", { id }),
+  /** 批量软删，整批一个事务；返回真正被删掉的张数 */
+  deleteCards: (ids: string[]) => invoke<number>("delete_cards", { ids }),
+  /** 批量移动到卡组，按传入顺序追加到末尾 */
+  moveCards: (ids: string[], deckId: string) =>
+    invoke<number>("move_cards", { ids, deckId }),
+  /** 批量追加标签（不覆盖已有），返回被改动过的卡片数 */
+  addTags: (ids: string[], tags: string[]) => invoke<number>("add_tags", { ids, tags }),
+  duplicateCard: (id: string) => invoke<string>("duplicate_card", { id }),
+  /** 拖拽排序：插到 prev 之后、next 之前（邻居基于「已移除拖拽项」的列表） */
+  reorderCard: (cardId: string, prevId: string | null, nextId: string | null) =>
+    invoke<string>("reorder_card", { cardId, prevId, nextId }),
+
+  /**
+   * 全文搜索：jieba 混合索引，查询侧 AND。deckId 为 null 时全库检索。
+   * 返回命中的卡片与实际参与匹配的 token（后者用来做高亮）。
+   */
+  searchCards: (
+    query: string,
+    opts: { deckId?: string | null; tag?: string | null; notetypeType?: string | null; limit?: number } = {},
+  ) =>
+    invoke<SearchResult>("search_cards", {
+      query,
+      deckId: opts.deckId ?? null,
+      tag: opts.tag ?? null,
+      notetypeType: opts.notetypeType ?? null,
+      limit: opts.limit ?? 200,
+    }),
+
+  // ---- 标签 ----
+  /** 全库标签清单（含使用次数），按次数降序 */
+  listTags: () => invoke<TagStat[]>("list_tags"),
+  /** 标签改名：逐张卡替换、同名合并，返回被改动的卡片数 */
+  renameTag: (oldTag: string, newTag: string) =>
+    invoke<number>("rename_tag", { old: oldTag, new: newTag }),
+  /** 删掉一个标签（从所有卡上摘掉），返回被改动的卡片数 */
+  deleteTag: (tag: string) => invoke<number>("delete_tag", { tag }),
+
+  listNotetypes: () => invoke<NotetypeInfo[]>("list_notetypes"),
+  stats: () => invoke<DeckStats>("deck_stats"),
+
+  // ---- 复习引擎 ----
+  /** 今日限额与进度。deckId 为 null 时统计全库。 */
+  reviewQuota: (deckId?: string | null) =>
+    invoke<ReviewQuota>("review_quota", { deckId: deckId ?? null }),
+  /** 某卡组的限额生效值与来源（自己设的 / 继承自上级 / 全局默认） */
+  deckLimits: (deckId: string) => invoke<DeckLimits>("deck_limits", { deckId }),
+  /** 写限额；传 null 表示清空 = 跟随上级 */
+  setDeckLimits: (deckId: string, newLimit: number | null, reviewLimit: number | null) =>
+    invoke<void>("set_deck_limits", { deckId, newLimit, reviewLimit }),
+  reviewQueue: (deckId: string | null, mode: QueueMode) =>
+    invoke<QueueItem[]>("review_queue", { deckId, mode }),
+  /** 右键「立即练习」：无视限额与到期日 */
+  practiceQueue: (cardId: string) => invoke<QueueItem[]>("practice_queue", { cardId }),
+  reviewPreview: (cardId: string, clozeGid = -1) =>
+    invoke<GradePreview>("review_preview", { cardId, clozeGid }),
+  gradeReview: (cardId: string, clozeGid: number, rating: Rating, durationMs: number) =>
+    invoke<GradeOutcome>("grade_review", { cardId, clozeGid, rating, durationMs }),
+
+  // ---- 错题巩固 ----
+  /** 只含 wrong_count > 0 的复习单元，按错误次数降序 */
+  consolidateQueue: (deckId?: string | null) =>
+    invoke<ConsolidateItem[]>("consolidate_queue", { deckId: deckId ?? null }),
+  /** 答对才消减 wrong_count；答错不动任何数据 */
+  consolidateResult: (cardId: string, clozeGid: number, correct: boolean) =>
+    invoke<number>("consolidate_result", { cardId, clozeGid, correct }),
+  consolidateSettings: () => invoke<ConsolidateSettings>("consolidate_settings"),
+  listWrongCards: (deckId?: string | null) =>
+    invoke<WrongCard[]>("list_wrong_cards", { deckId: deckId ?? null }),
+
+  // ---- 数据出口 ----
+  /** 默认备份目录（`<data>/backups`） */
+  defaultBackupDir: () => invoke<string>("default_backup_dir"),
+  /** 本机已存在的网盘同步目录，界面一键填入 */
+  detectSyncDirs: () => invoke<SyncDir[]>("detect_sync_dirs"),
+  /** 整库快照到 `dir/tiku-<时间戳>/`，超过 keep 份时清掉最老的 */
+  backupNow: (dir: string, includeMedia: boolean, keep: number) =>
+    invoke<BackupResult>("backup_now", { dir, includeMedia, keep }),
+  listBackups: (dir: string) => invoke<BackupEntry[]>("list_backups", { dir }),
+  /** 导出到 `<dir>/导出/tiku-<时间戳>.<csv|json>`，范围与列由五个开关决定 */
+  exportData: (dir: string, format: "csv" | "json", options: ExportOptions) =>
+    invoke<ExportResult>("export_data", { dir, format, options }),
+  /** 用一份备份文件夹覆盖当前库；会先自动备份当前库 */
+  restoreBackup: (path: string) => invoke<RestoreResult>("restore_backup", { path }),
+  /** 在文件管理器里打开目录/文件 */
+  openFolder: (path: string) => invoke<void>("open_folder", { path }),
+
+  // ---- 云同步（WebDAV） ----
+  cloudConfig: () => invoke<CloudConfig | null>("cloud_config"),
+  cloudSaveConfig: (config: CloudConfig) => invoke<void>("cloud_save_config", { config }),
+  /** 探测服务器 + 列远端目录，验证地址与账号 */
+  cloudTest: (config: CloudConfig) => invoke<string>("cloud_test", { config }),
+  cloudUpload: (config: CloudConfig, backupPath: string, keep: number) =>
+    invoke<UploadResult>("cloud_upload", { config, backupPath, keep }),
+  cloudList: (config: CloudConfig) => invoke<CloudFile[]>("cloud_list", { config }),
+  cloudDownload: (config: CloudConfig, name: string, destDir: string) =>
+    invoke<string>("cloud_download", { config, name, destDir }),
+  cloudDelete: (config: CloudConfig, name: string) =>
+    invoke<void>("cloud_delete", { config, name }),
+
+  // ---- 云同步（百度网盘） ----
+  //
+  // 凭据不经过前端：AppKey / SecretKey 由后端读 data/baidu.json，
+  // 这里的参数只有「用户从授权页复制回来的 code」和文件名。
+  baiduStatus: () => invoke<BaiduStatus>("baidu_status"),
+  /** 授权页地址，拿系统浏览器打开 */
+  baiduAuthorizeUrl: () => invoke<string>("baidu_authorize_url"),
+  /** 打开授权页并返回地址（一步到位，省得前端再调一次系统浏览器） */
+  baiduOpenAuthorize: () => invoke<string>("baidu_open_authorize"),
+  /** 用授权码换 token，成功后返回账号信息 */
+  baiduExchangeCode: (code: string) => invoke<BaiduStatus>("baidu_exchange_code", { code }),
+  baiduLogout: () => invoke<void>("baidu_logout"),
+  baiduSetRemoteDir: (dir: string) => invoke<string>("baidu_set_remote_dir", { dir }),
+  baiduTest: () => invoke<string>("baidu_test"),
+  baiduUpload: (backupPath: string, keep: number) =>
+    invoke<UploadResult>("baidu_upload", { backupPath, keep }),
+  baiduList: () => invoke<CloudFile[]>("baidu_list"),
+  baiduDownload: (name: string, destDir: string) =>
+    invoke<string>("baidu_download", { name, destDir }),
+  baiduDelete: (name: string) => invoke<void>("baidu_delete", { name }),
+};

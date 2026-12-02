@@ -1,0 +1,261 @@
+export interface DeckNode {
+  id: string;
+  name: string;
+  parent_id: string | null;
+  path: string;
+  depth: number;
+  sort_key: string;
+  daily_new_limit: number | null;
+  daily_review_limit: number | null;
+  collapsed: boolean;
+  card_count: number;
+}
+
+export interface CardSummary {
+  id: string;
+  deck_id: string;
+  notetype_id: string;
+  notetype_name: string;
+  notetype_type: string;
+  fields: Record<string, unknown>;
+  tags: string[];
+  /** 卡片级配置（选项字母开关等），空对象表示全用默认值 */
+  config: Record<string, unknown>;
+  sort_key: string;
+  created_at: number;
+  updated_at: number;
+  due: number | null;
+  state: string | null;
+}
+
+export interface NotetypeInfo {
+  id: string;
+  name: string;
+  type: string;
+  fields: { name: string; order: number }[];
+  templates: { name: string; front: string; back: string }[];
+}
+
+/** 全库标签清单里的一项 */
+export interface TagStat {
+  tag: string;
+  /** 用了这个标签的卡片数 */
+  count: number;
+}
+
+/** 搜索结果：命中卡片 + 实际参与匹配的 token（界面拿去做高亮） */
+export interface SearchResult {
+  cards: CardSummary[];
+  tokens: string[];
+}
+
+export interface DeckStats {
+  total_cards: number;
+  total_decks: number;
+  due_today: number;
+  new_cards: number;
+}
+
+export type QueueMode = "new" | "review" | "mixed";
+export type Rating = "again" | "hard" | "good";
+
+/** 今日限额与进度 */
+export interface ReviewQuota {
+  new_limit: number;
+  review_limit: number;
+  new_done: number;
+  review_done: number;
+  new_left: number;
+  review_left: number;
+  new_available: number;
+  review_available: number;
+  /** 卡组子树内 wrong_count > 0 的复习单元数 */
+  wrong_available: number;
+}
+
+/** 复习队列里的一个复习单元 */
+/** 复习正面里的一处填空。顺序与 front 中 `{{blank:…}}` 的先后一致 */
+export interface BlankUnit {
+  /** 所属填空组 */
+  gid: number;
+  /** 被遮了几个字，界面按它撑开留白宽度 */
+  width: number;
+  hint: string;
+  /** 属于当前复习组：只有这些能在正面被逐个揭开 */
+  current: boolean;
+  /** 揭开的答案（marker 文本）；非当前组为空 */
+  answer: string;
+}
+
+export interface QueueItem {
+  card_id: string;
+  deck_id: string;
+  cloze_gid: number;
+  notetype_name: string;
+  notetype_type: string;
+  fields: Record<string, unknown>;
+  tags: string[];
+  config: Record<string, unknown>;
+  front: string;
+  back: string;
+  /** 正面每一处填空的答案与归属，供「点一处揭一处」 */
+  blank_units: BlankUnit[];
+  state: string;
+  interval: number;
+  ease_factor: number;
+  repetitions: number;
+  due_date: number;
+  preview_again: string;
+  preview_hard: string;
+  preview_good: string;
+}
+
+export interface GradePreview {
+  again: string;
+  hard: string;
+  good: string;
+}
+
+export interface GradeOutcome {
+  interval: number;
+  interval_label: string;
+  due_date: number;
+  state: string;
+  ease_factor: number;
+  repetitions: number;
+  lapses: number;
+  wrong_count: number;
+  next: GradePreview;
+}
+
+/** 巩固队列的一项：复习单元 + 它还欠几次 */
+export interface ConsolidateItem extends QueueItem {
+  wrong_count: number;
+  last_wrong_at: number | null;
+}
+
+/** 错题集里的一张卡（一张卡可能有多个 cloze 组各错各的） */
+export interface WrongCard extends CardSummary {
+  wrong_count: number;
+  wrong_units: number;
+}
+
+export interface ConsolidateSettings {
+  /** 正常队列出完后自动进入巩固 */
+  auto_enter: boolean;
+  /** 需连续答对几次才移出队列，1 = 答对一次即移出 */
+  require_streak: number;
+}
+
+// ---------------- 数据出口：备份与导出 ----------------
+
+/** 本机探测到的网盘同步目录 */
+export interface SyncDir {
+  name: string;
+  path: string;
+}
+
+/** 一份备份（`<dir>/tiku-<时间戳>/`） */
+export interface BackupEntry {
+  name: string;
+  path: string;
+  db_bytes: number;
+  media_files: number;
+  media_bytes: number;
+  /** 毫秒 */
+  created_at: number;
+}
+
+export interface BackupResult {
+  entry: BackupEntry;
+  /** 超出版数被清掉的旧备份 */
+  removed: string[];
+}
+
+export interface ExportResult {
+  path: string;
+  bytes: number;
+  rows: number;
+}
+
+/**
+ * 导出的五个开关。
+ *
+ * 范围：`cardIds`（选中的卡片）> `deckId`（当前卡组）> 全库。
+ * `types` / `tags` 为空数组即不限；`tags` 是「命中任一」。
+ */
+export interface ExportOptions {
+  deckId?: string | null;
+  cardIds?: string[] | null;
+  types: string[];
+  tags: string[];
+  includeTags: boolean;
+  includeProgress: boolean;
+  /** true 保留 `$x$` / `{{c1::…}}` / 图片引用原样；false 转纯文本 */
+  richText: boolean;
+}
+
+/** WebDAV 云同步配置。密码用应用密码，不是登录密码 */
+export interface CloudConfig {
+  url: string;
+  username: string;
+  password: string;
+  /** 远端目录，如 TiKu；上传时不存在会自动创建 */
+  remote_dir: string;
+}
+
+/** 远端的一份备份包 */
+export interface CloudFile {
+  name: string;
+  bytes: number;
+  /** 服务器给的原始时间串，格式各家不一，原样显示 */
+  modified: string;
+}
+
+/** 上传结果：传上去的那份 + 顺手清掉的旧备份 */
+export interface UploadResult {
+  file: CloudFile;
+  /** 这次清掉的旧备份名（按删掉的顺序） */
+  removed: string[];
+  /** 清理失败时的提示。上传本身是成功的，所以只算提醒 */
+  prune_warning: string | null;
+}
+
+/**
+ * 百度网盘登录态。`authorized` 只表示「本地有 token」，
+ * token 过期会在下一次真实请求时自动刷新，所以不用前端判断。
+ */
+export interface BaiduStatus {
+  authorized: boolean;
+  nickname: string;
+  quota_used: number;
+  quota_total: number;
+  /** 远端目录，第三方应用只能是 `/apps/<应用名>/...` */
+  remote_dir: string;
+}
+
+/** 限额生效值与它的来历：自己设的 / 从某个上级继承 / 全局默认 */
+export interface LimitInfo {
+  value: number;
+  /** self = 本卡组设定，inherited = 继承自上级，global = 全局默认 */
+  source: "self" | "inherited" | "global";
+  /** inherited 时的来源卡组名，其余情况为 null */
+  deck_name: string | null;
+}
+
+/** 某卡组的两条限额：生效值 + 自己设的原始值（null = 跟随上级） */
+export interface DeckLimits {
+  new: LimitInfo;
+  review: LimitInfo;
+  own_new: number | null;
+  own_review: number | null;
+}
+
+/** 恢复备份的结果 */
+export interface RestoreResult {
+  db_bytes: number;
+  /** 恢复前自动存下的那一份（完整路径），恢复错了还能换回来 */
+  safety_backup: string;
+  /** 从备份里补回来的图片张数 */
+  media_files: number;
+}
