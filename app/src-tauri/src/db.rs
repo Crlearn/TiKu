@@ -1,3 +1,4 @@
+use crate::guard::{self, GuardState};
 use crate::search;
 use fractional_index::FractionalIndex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -8,17 +9,88 @@ use std::sync::Mutex;
 /// DDL 单一来源：直接嵌入 docs/schema-v1.sql，避免两份漂移。
 pub const SCHEMA: &str = include_str!("../../../docs/schema-v1.sql");
 
-pub struct Db(pub Mutex<Connection>);
+/// 连接 + 护栏状态。状态单独一把锁：命令里常年持有连接锁，
+/// 读状态的命令不该被它挡住。
+pub struct Db(pub Mutex<Connection>, pub Mutex<GuardState>);
 
 impl Db {
-    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+    /// 打开库并跑完启动护栏，顺序不能换：
+    ///
+    /// 1. 先看有没有上次没走完的迁移（`pending.json`），有就先回退；
+    /// 2. `quick_check`，坏库直接进只读保护，**不迁移**；
+    /// 3. 老库迁移前快照，失败回退并进只读。
+    ///
+    /// 返回 `Err` 只用于「连打开都做不到」（路径无权限、磁盘满）；
+    /// 库损坏、迁移失败都走只读保护，让界面还能起来导数据。
+    pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let conn = Connection::open(path)?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        migrate(&conn)?;
-        Ok(Db(Mutex::new(conn)))
+        let mut conn = Connection::open(path).map_err(|e| format!("打开数据库失败：{e}"))?;
+        let backup_dir = guard::snapshot_dir(path);
+        let mut state = GuardState::default();
+
+        // 1) 上次迁移没走完：回退到快照再继续，别在半个库上接着跑
+        if let Some(p) = guard::read_pending(&backup_dir) {
+            let snap = backup_dir.join(&p.snapshot);
+            let version = guard::user_version(&conn).unwrap_or(0);
+            if p.from == version && snap.is_file() {
+                guard::rollback(&mut conn, path, &snap, p.from)?;
+                state.rolled_back = Some(format!(
+                    "上次升级到 v{} 没走完，已回退到升级前的快照",
+                    guard::SCHEMA_VERSION
+                ));
+            }
+            guard::clear_pending(&backup_dir);
+        }
+
+        // 2) 完整性：坏库不迁移、不写入，只让用户读与导出
+        if let Err(detail) = guard::quick_check(&conn) {
+            guard::lock_read_only(&conn);
+            state.read_only = true;
+            state.integrity = Some(detail);
+            state.version = guard::user_version(&conn).unwrap_or(0);
+            return Ok(Db(Mutex::new(conn), Mutex::new(state)));
+        }
+
+        guard::configure(&conn).map_err(|e| format!("初始化数据库连接失败：{e}"))?;
+
+        // 3) 迁移：老库先快照，失败回退并进只读
+        let version = guard::user_version(&conn).map_err(|e| format!("读库版本失败：{e}"))?;
+        if version < guard::SCHEMA_VERSION {
+            let snap = if version > 0 {
+                Some(guard::pre_migrate_snapshot(&conn, path, version)?)
+            } else {
+                None // 空库直接建表，没有可回退的东西
+            };
+            match migrate(&conn) {
+                Ok(()) => {
+                    guard::clear_pending(&backup_dir);
+                    if version > 0 {
+                        state.migrated_from = Some(version);
+                        state.snapshot = snap
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned());
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if let Some(s) = &snap {
+                        guard::rollback(&mut conn, path, s, version)?;
+                        state.rolled_back = Some(format!(
+                            "升级到 v{} 失败，已回退到升级前的快照",
+                            guard::SCHEMA_VERSION
+                        ));
+                    }
+                    guard::lock_read_only(&conn);
+                    state.read_only = true;
+                    state.migration_error = Some(msg);
+                }
+            }
+        }
+        state.version = guard::user_version(&conn).unwrap_or(version);
+        Ok(Db(Mutex::new(conn), Mutex::new(state)))
     }
 }
 
@@ -40,13 +112,36 @@ pub fn detach(conn: &mut Connection) -> rusqlite::Result<()> {
 pub fn reopen(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
     *conn = Connection::open_in_memory()?;
     let fresh = Connection::open(path)?;
-    fresh.pragma_update(None, "foreign_keys", "ON")?;
+    guard::configure(&fresh)?;
     migrate(&fresh)?;
     *conn = fresh;
     Ok(())
 }
 
-fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+/// 只换连接、不迁移：回退到快照后用。
+///
+/// 不能用 `reopen`——那里会跑 `migrate`，而回退的目的正是「停在迁移前的版本」，
+/// 一跑迁移就又回到刚才失败的那一步。
+pub fn reopen_raw(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
+    *conn = Connection::open_in_memory()?;
+    let fresh = Connection::open(path)?;
+    guard::configure(&fresh)?;
+    *conn = fresh;
+    Ok(())
+}
+
+/// 恢复备份后再查一遍完整性；坏了立刻上只读锁。返回失败明细（`None` = 没问题）。
+pub fn recheck(conn: &Connection) -> Option<String> {
+    match guard::quick_check(conn) {
+        Ok(()) => None,
+        Err(detail) => {
+            guard::lock_read_only(conn);
+            Some(detail)
+        }
+    }
+}
+
+pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(SCHEMA)?;
@@ -92,6 +187,31 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         // （选项标绿、横线分割、拖拽），模板里的 front/back 只负责题干 / 答案主体。
         add_answer_and_analysis(conn)?;
         conn.pragma_update(None, "user_version", 7)?;
+    }
+    if version < 8 {
+        // review_log 补「评分前」完整快照，撤销才能把 due / repetitions / lapses /
+        // wrong_count / first_seen_at 一起还原（interval / ease / state 早就有）。
+        add_review_log_before_columns(conn)?;
+        conn.pragma_update(None, "user_version", 8)?;
+    }
+    Ok(())
+}
+
+/// v7 → v8：`review_log` 追加撤销所需的 before 快照列。
+///
+/// 只加列不改旧列；旧日志这些列为 NULL，撤销时按「缺少回滚信息」拒绝，
+/// 不会用猜测值把调度写坏。
+fn add_review_log_before_columns(conn: &Connection) -> rusqlite::Result<()> {
+    for (col, ty) in [
+        ("due_before", "INTEGER"),
+        ("repetitions_before", "INTEGER"),
+        ("lapses_before", "INTEGER"),
+        ("wrong_count_before", "INTEGER"),
+        ("first_seen_before", "INTEGER"),
+    ] {
+        if !has_column(conn, "review_log", col)? {
+            conn.execute(&format!("ALTER TABLE review_log ADD COLUMN {col} {ty}"), [])?;
+        }
     }
     Ok(())
 }
@@ -630,11 +750,15 @@ pub fn map_card_row(r: &Row) -> rusqlite::Result<CardSummary> {
 ///
 /// 三个字段都是「给了才筛」：`None` 表示不限。类型取 `notetype.type`
 /// （QA / CLOZE / CHOICE / NOTE），标签按「包含其中一个」匹配。
+///
+/// `sort` 只作用于列表，取值 manual / due / created / updated / wrong / difficulty，
+/// 未知值一律回落到 manual（手排顺序，即 `sort_key`）。
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CardFilter {
     pub deck_id: Option<String>,
     pub tag: Option<String>,
     pub notetype_type: Option<String>,
+    pub sort: Option<String>,
 }
 
 pub fn list_cards(
@@ -642,6 +766,37 @@ pub fn list_cards(
     deck_id: Option<&str>,
 ) -> rusqlite::Result<Vec<CardSummary>> {
     list_cards_filtered(conn, &CardFilter { deck_id: deck_id.map(str::to_string), ..Default::default() })
+}
+
+/// 列表排序的 ORDER BY 片段。
+///
+/// 全是常量白名单，不接受外部拼串；未知取值回落到手排（`sort_key`）。
+/// 「到期」只看已学过的单元（`first_seen_at IS NOT NULL`），未学的卡不参与到期排序；
+/// 没有调度记录的卡排在最后，避免新卡把到期列表冲乱。
+fn order_by_clause(sort: Option<&str>) -> &'static str {
+    match sort.unwrap_or("manual") {
+        "due" => {
+            "(SELECT MIN(r.due_date) FROM review r
+              WHERE r.card_id = c.id AND r.deleted = 0 AND r.first_seen_at IS NOT NULL) IS NULL,
+             (SELECT MIN(r.due_date) FROM review r
+              WHERE r.card_id = c.id AND r.deleted = 0 AND r.first_seen_at IS NOT NULL) ASC,
+             c.sort_key"
+        }
+        "created" => "c.created_at DESC, c.id",
+        "updated" => "c.updated_at DESC, c.id",
+        "wrong" => {
+            "COALESCE((SELECT MAX(r.wrong_count) FROM review r
+              WHERE r.card_id = c.id AND r.deleted = 0), 0) DESC, c.sort_key"
+        }
+        "difficulty" => {
+            "(SELECT MIN(r.ease_factor) FROM review r
+              WHERE r.card_id = c.id AND r.deleted = 0) IS NULL,
+             (SELECT MIN(r.ease_factor) FROM review r
+              WHERE r.card_id = c.id AND r.deleted = 0) ASC,
+             c.sort_key"
+        }
+        _ => "c.sort_key",
+    }
 }
 
 /// 带筛选的列表。标签用 `json_each` 展开 `card.tags` 比字符串 LIKE 可靠：
@@ -658,7 +813,8 @@ pub fn list_cards_filtered(
            AND (?1 IS NULL OR c.deck_id = ?1)
            AND (?2 IS NULL OR n.type = ?2)
            AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value = ?3))
-         ORDER BY c.sort_key"
+         ORDER BY {}",
+        order_by_clause(filter.sort.as_deref())
     );
 
     let mut stmt = conn.prepare(&sql)?;
@@ -2458,6 +2614,7 @@ mod tests {
                 deck_id: Some(deck.id.clone()),
                 tag: Some("公式推导".into()),
                 notetype_type: Some("NOTE".into()),
+                sort: None,
             },
         )
         .unwrap();
@@ -2469,6 +2626,97 @@ mod tests {
         )
         .unwrap();
         assert!(none.is_empty());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 列表排序：手排 / 创建时间 / 到期 / 错误次数。
+    ///
+    /// 「到期」只认已学过的单元，没学过的卡排最后；未知排序值回落到手排。
+    #[test]
+    fn card_list_sort_options() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = create_deck(&conn, "排序", None).unwrap();
+        let qa: String = conn
+            .query_row("SELECT id FROM notetype WHERE type = 'QA'", [], |r| r.get(0))
+            .unwrap();
+
+        let a = create_card(
+            &conn,
+            &deck.id,
+            &qa,
+            serde_json::json!({"问题": "甲", "答案": "1"}),
+            vec![],
+        )
+        .unwrap();
+        let b = create_card(
+            &conn,
+            &deck.id,
+            &qa,
+            serde_json::json!({"问题": "乙", "答案": "2"}),
+            vec![],
+        )
+        .unwrap();
+        let c = create_card(
+            &conn,
+            &deck.id,
+            &qa,
+            serde_json::json!({"问题": "丙", "答案": "3"}),
+            vec![],
+        )
+        .unwrap();
+
+        // 时间戳拉开，避免同毫秒导致顺序不稳
+        for (id, created) in [(&a, 1_000i64), (&b, 2_000), (&c, 3_000)] {
+            conn.execute(
+                "UPDATE card SET created_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![id, created],
+            )
+            .unwrap();
+        }
+
+        let ids = |sort: &str| -> Vec<String> {
+            list_cards_filtered(
+                &conn,
+                &CardFilter { sort: Some(sort.into()), ..Default::default() },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
+        };
+
+        // 手排 = 建卡顺序（sort_key 递增）
+        assert_eq!(ids("manual"), vec![a.clone(), b.clone(), c.clone()]);
+        // 未知取值回落手排
+        assert_eq!(ids("nonsense"), vec![a.clone(), b.clone(), c.clone()]);
+        // 创建时间倒序
+        assert_eq!(ids("created"), vec![c.clone(), b.clone(), a.clone()]);
+
+        // 调度：a 最早到期，c 次之，b 没学过
+        // （create_card 已为每张卡建好 review 行，这里只改字段，别重复插入）
+        for (id, due, first_seen) in [
+            (&a, 10_000i64, Some(1i64)),
+            (&c, 20_000, Some(1)),
+            (&b, 5_000, None), // 没学过：即使 due 更早也不参与到期排序
+        ] {
+            conn.execute(
+                "UPDATE review SET due_date = ?2, first_seen_at = ?3, state = 'review'
+                 WHERE card_id = ?1 AND cloze_gid = -1",
+                params![id, due, first_seen],
+            )
+            .unwrap();
+        }
+        assert_eq!(ids("due"), vec![a.clone(), c.clone(), b.clone()]);
+
+        // 错误次数降序：b 最多
+        conn.execute("UPDATE review SET wrong_count = 3 WHERE card_id = ?1", params![b])
+            .unwrap();
+        conn.execute("UPDATE review SET wrong_count = 1 WHERE card_id = ?1", params![c])
+            .unwrap();
+        assert_eq!(ids("wrong"), vec![b.clone(), c.clone(), a.clone()]);
 
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);

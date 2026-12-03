@@ -1,5 +1,5 @@
 -- ============================================================
--- TiKu 数据模型 v1（已冻结，基线 user_version = 6）
+-- TiKu 数据模型 v1（已冻结，基线 user_version = 8）
 --
 -- 冻结的含义：**语义定稿，之后只加不改**。
 --   * 这份文件只在「新库」上执行一次（`include_str!` 编进二进制，user_version = 0 时整库跑），
@@ -137,6 +137,13 @@ CREATE TABLE review_log (
     state_before    TEXT,
     state_after     TEXT,
     reviewed_at     INTEGER NOT NULL,
+    -- v8 追加：撤销评分需要的完整「评分前」快照。
+    -- 旧日志这五列为 NULL，撤销时会被判为「缺少回滚信息」而不动数据。
+    due_before            INTEGER,
+    repetitions_before    INTEGER,
+    lapses_before         INTEGER,
+    wrong_count_before    INTEGER,
+    first_seen_before     INTEGER,
     sync_version    INTEGER NOT NULL DEFAULT 0,
     deleted         INTEGER NOT NULL DEFAULT 0
 );

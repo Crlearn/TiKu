@@ -134,6 +134,17 @@ export interface GradeOutcome {
   next: GradePreview;
 }
 
+/** 撤销一次评分的结果：界面据此把进度与计数退回评分前 */
+export interface UndoOutcome {
+  card_id: string;
+  cloze_gid: number;
+  /** 被撤销的那次评分（again / hard / good） */
+  rating: string;
+  interval: number;
+  due_date: number;
+  state: string;
+}
+
 /** 巩固队列的一项：复习单元 + 它还欠几次 */
 export interface ConsolidateItem extends QueueItem {
   wrong_count: number;
@@ -356,4 +367,21 @@ export interface RestoreResult {
   safety_backup: string;
   /** 从备份里补回来的图片张数 */
   media_files: number;
+}
+
+/** 启动护栏状态：库是否被只读保护、迁移有没有回退 */
+export interface DbGuard {
+  readOnly: boolean;
+  /** 当前 schema 版本 */
+  version: number;
+  /** 完整性检查失败明细；只在 readOnly 时可能有值 */
+  integrity: string | null;
+  /** 迁移报错原文 */
+  migrationError: string | null;
+  /** 本次启动做过的回退说明 */
+  rolledBack: string | null;
+  /** 本次启动从哪个版本迁上来 */
+  migratedFrom: number | null;
+  /** 迁移前快照文件名（在数据目录 migrate-backup/ 下） */
+  snapshot: string | null;
 }

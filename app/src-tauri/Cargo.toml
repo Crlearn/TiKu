@@ -12,7 +12,10 @@ edition = "2024"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "app_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# cdylib = 安卓（JNI .so）；rlib = 桌面可执行文件与测试
+# staticlib 只有 iOS 需要，且每次都产出 ~916 MB 的 app_lib.lib，暂不启用；
+# 将来做 iOS 时把 "staticlib" 加回本数组即可。
+crate-type = ["cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -20,6 +23,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
+# 单实例：第二个进程把已有窗口叫到前面，而不是再开一个去写同一个库
+tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

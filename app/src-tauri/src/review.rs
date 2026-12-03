@@ -906,6 +906,17 @@ pub struct GradeOutcome {
     pub next: GradePreview,
 }
 
+/// 撤销一次评分的结果：界面据此把进度条和计数退回去。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoOutcome {
+    pub card_id: String,
+    pub cloze_gid: i64,
+    pub rating: String,
+    pub interval: f64,
+    pub due_date: i64,
+    pub state: String,
+}
+
 /// 只算不写：给界面预显示「下次间隔」
 pub fn preview(conn: &Connection, card_id: &str, gid: i64) -> rusqlite::Result<GradePreview> {
     let sched = read_sched(conn, card_id, gid)?;
@@ -935,6 +946,40 @@ fn read_sched(conn: &Connection, card_id: &str, gid: i64) -> rusqlite::Result<Sc
     .ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
+/// 评分前的完整单元快照。`Sched` 只装调度算法要用的五元组，
+/// 撤销还要 `due_date` / `wrong_count` / `first_seen_at`，所以单独取。
+struct UnitSnapshot {
+    sched: Sched,
+    due_date: i64,
+    wrong_count: i64,
+    first_seen_at: Option<i64>,
+}
+
+fn read_unit(conn: &Connection, card_id: &str, gid: i64) -> rusqlite::Result<UnitSnapshot> {
+    conn.query_row(
+        "SELECT interval, ease_factor, repetitions, lapses, state,
+                due_date, wrong_count, first_seen_at
+         FROM review WHERE card_id = ?1 AND cloze_gid = ?2 AND deleted = 0",
+        params![card_id, gid],
+        |r| {
+            Ok(UnitSnapshot {
+                sched: Sched {
+                    interval: r.get(0)?,
+                    ease_factor: r.get(1)?,
+                    repetitions: r.get(2)?,
+                    lapses: r.get(3)?,
+                    state: r.get(4)?,
+                },
+                due_date: r.get(5)?,
+                wrong_count: r.get(6)?,
+                first_seen_at: r.get(7)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
 /// 评分并落库：更新 review，写 review_log，返回新状态。
 ///
 /// `wrong_count` 只在「重来」时 +1，供错题巩固使用（阶段二只消减不加）。
@@ -945,8 +990,9 @@ pub fn grade(
     rating: Rating,
     duration_ms: i64,
 ) -> rusqlite::Result<GradeOutcome> {
-    let before = read_sched(conn, card_id, gid)?;
-    let after = apply(&before, rating);
+    let snapshot = read_unit(conn, card_id, gid)?;
+    let before = &snapshot.sched;
+    let after = apply(before, rating);
     let days = interval_days(after.interval);
     let now = now_ms();
     let due = local_midnight_ms(conn, days)?;
@@ -983,8 +1029,10 @@ pub fn grade(
     tx.execute(
         "INSERT INTO review_log (id, card_id, cloze_gid, rating, duration,
                                  interval_before, interval_after, ease_before, ease_after,
-                                 state_before, state_after, reviewed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                 state_before, state_after, reviewed_at,
+                                 due_before, repetitions_before, lapses_before,
+                                 wrong_count_before, first_seen_before)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             uuid::Uuid::new_v4().to_string(),
             card_id,
@@ -997,7 +1045,12 @@ pub fn grade(
             after.ease_factor,
             before.state,
             after.state,
-            now
+            now,
+            snapshot.due_date,
+            before.repetitions,
+            before.lapses,
+            snapshot.wrong_count,
+            snapshot.first_seen_at
         ],
     )?;
 
@@ -1024,6 +1077,89 @@ pub fn grade(
             good: interval_label(apply(&after, Rating::Good).interval),
         },
     })
+}
+
+/// 撤销该复习单元最近一次评分。
+///
+/// 只认 `review_log` 里 `deleted = 0` 的最后一条：用它的 before 快照整体回写
+/// `review`，再把这条日志标 `deleted = 1`（留痕但不再参与撤销与统计）。
+/// 旧版本写的日志缺 before 列，返回错误而不是拿猜测值覆盖调度。
+///
+/// 返回 `Ok(None)` 表示没有可撤销的记录（没评过、已撤过、或单元被删）。
+pub fn undo_last_grade(
+    conn: &Connection,
+    card_id: &str,
+    gid: i64,
+) -> Result<Option<UndoOutcome>, String> {
+    let row = conn
+        .query_row(
+            "SELECT id, rating, interval_before, ease_before, state_before,
+                    due_before, repetitions_before, lapses_before,
+                    wrong_count_before, first_seen_before
+             FROM review_log
+             WHERE card_id = ?1 AND cloze_gid = ?2 AND deleted = 0
+             ORDER BY reviewed_at DESC, rowid DESC
+             LIMIT 1",
+            params![card_id, gid],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let Some((log_id, rating, interval, ease, state, due, reps, lapses, wrong, first)) = row else {
+        return Ok(None);
+    };
+    let (due, reps, lapses, wrong) = match (due, reps, lapses, wrong) {
+        (Some(d), Some(rp), Some(l), Some(w)) => (d, rp, l, w),
+        _ => {
+            return Err(
+                "这次评分来自旧版本，缺少回滚信息（due / repetitions），无法撤销".to_string(),
+            )
+        }
+    };
+
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let n = tx
+        .execute(
+            "UPDATE review SET
+                 interval = ?3, ease_factor = ?4, repetitions = ?5, lapses = ?6,
+                 state = ?7, due_date = ?8, wrong_count = ?9, first_seen_at = ?10,
+                 updated_at = ?11
+             WHERE card_id = ?1 AND cloze_gid = ?2 AND deleted = 0",
+            params![card_id, gid, interval, ease, reps, lapses, state, due, wrong, first, now_ms()],
+        )
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE review_log SET deleted = 1 WHERE id = ?1",
+        params![log_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(Some(UndoOutcome {
+        card_id: card_id.to_string(),
+        cloze_gid: gid,
+        rating,
+        interval,
+        due_date: due,
+        state,
+    }))
 }
 
 #[cfg(test)]
@@ -1255,6 +1391,89 @@ mod tests {
         assert_eq!(rating, "again");
         assert_eq!(ib, 0.0);
         assert_eq!(ia, 1.0);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn undo_restores_exact_previous_scheduling() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "资料", None).unwrap();
+        let cid = seed_card(&conn, &deck.id, "基期怎么算？", "现期/(1+增长率)");
+
+        // 连评两次，撤销只回退最近一次
+        let first = grade(&conn, &cid, -1, Rating::Good, 100).unwrap();
+        let second = grade(&conn, &cid, -1, Rating::Hard, 100).unwrap();
+        assert!(second.interval > first.interval);
+
+        let undo = undo_last_grade(&conn, &cid, -1)
+            .unwrap()
+            .expect("应有一条可撤销记录");
+        assert_eq!(undo.rating, "hard");
+        assert_eq!(undo.interval, first.interval);
+        assert_eq!(undo.state, first.state);
+        assert_eq!(undo.due_date, first.due_date);
+
+        let (interval, reps, lapses, wrong, due, first_seen): (
+            f64,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<i64>,
+        ) = conn
+            .query_row(
+                "SELECT interval, repetitions, lapses, wrong_count, due_date, first_seen_at
+                 FROM review WHERE card_id = ?1 AND cloze_gid = -1",
+                params![cid],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(interval, first.interval);
+        assert_eq!(reps, 1, "撤销 hard 后应回到第一次评分后的 repetitions");
+        assert_eq!(lapses, 0);
+        assert_eq!(wrong, 0);
+        assert_eq!(due, first.due_date);
+        assert!(first_seen.is_some(), "first_seen_at 不该被撤销清掉");
+
+        // 再撤一次：回到未学状态
+        let undo2 = undo_last_grade(&conn, &cid, -1)
+            .unwrap()
+            .expect("第一次评分也可撤");
+        assert_eq!(undo2.rating, "good");
+        let (interval0, reps0, first0): (f64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT interval, repetitions, first_seen_at
+                 FROM review WHERE card_id = ?1 AND cloze_gid = -1",
+                params![cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(interval0, 0.0);
+        assert_eq!(reps0, 0);
+        assert_eq!(first0, None, "撤销首次学习应回到未学");
+
+        // 日志都作废后没有可撤的了
+        assert!(undo_last_grade(&conn, &cid, -1).unwrap().is_none());
+        let alive: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM review_log WHERE card_id = ?1 AND deleted = 0",
+                params![cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alive, 0);
 
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);

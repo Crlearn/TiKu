@@ -9,6 +9,7 @@ import type {
   CloudLatest,
   ConsolidateItem,
   ConsolidateSettings,
+  DbGuard,
   DeckNode,
   DeckLimits,
   DeckStats,
@@ -30,6 +31,7 @@ import type {
   SyncDir,
   TagStat,
   TrashItems,
+  UndoOutcome,
   UploadResult,
   WrongCard,
 } from "./types";
@@ -47,12 +49,18 @@ export const api = {
   setDeckCollapsed: (id: string, collapsed: boolean) =>
     invoke<void>("set_deck_collapsed", { id, collapsed }),
 
-  /** 列表。tag / notetypeType 为筛选条件，null = 不限 */
-  listCards: (deckId?: string | null, tag?: string | null, notetypeType?: string | null) =>
+  /** 列表。tag / notetypeType 为筛选条件（null = 不限），sort 为排序（null = 手排） */
+  listCards: (
+    deckId?: string | null,
+    tag?: string | null,
+    notetypeType?: string | null,
+    sort?: string | null,
+  ) =>
     invoke<CardSummary[]>("list_cards", {
       deckId: deckId ?? null,
       tag: tag ?? null,
       notetypeType: notetypeType ?? null,
+      sort: sort ?? null,
     }),
   createCard: (
     deckId: string,
@@ -144,6 +152,9 @@ export const api = {
     invoke<GradePreview>("review_preview", { cardId, clozeGid }),
   gradeReview: (cardId: string, clozeGid: number, rating: Rating, durationMs: number) =>
     invoke<GradeOutcome>("grade_review", { cardId, clozeGid, rating, durationMs }),
+  /** 撤销该复习单元最近一次评分；null = 没有可撤销的记录 */
+  undoGrade: (cardId: string, clozeGid: number) =>
+    invoke<UndoOutcome | null>("undo_grade", { cardId, clozeGid }),
 
   // ---- 错题巩固 ----
   /** 只含 wrong_count > 0 的复习单元，按错误次数降序 */
@@ -180,6 +191,8 @@ export const api = {
     invoke<ExportPreview>("export_preview", { options }),
   /** 用一份备份文件夹覆盖当前库；会先自动备份当前库 */
   restoreBackup: (path: string) => invoke<RestoreResult>("restore_backup", { path }),
+  /** 启动护栏状态：只读保护 / 迁移回退 / 完整性明细 */
+  guardState: () => invoke<DbGuard>("db_guard_state"),
   /** 在文件管理器里打开目录/文件 */
   openFolder: (path: string) => invoke<void>("open_folder", { path }),
 

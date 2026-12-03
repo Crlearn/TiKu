@@ -5,6 +5,7 @@ import type {
   CardSummary,
   CloudLatest,
   ConsolidateSettings,
+  DbGuard,
   DeckNode,
   DeckStats,
   NotetypeInfo,
@@ -66,6 +67,8 @@ export default function App() {
   const [limitsDeck, setLimitsDeck] = useState<DeckNode | null>(null);
   /** 备份偏好（目录、是否带图、保留份数、每日自动备份） */
   const [backupCfg, setBackupCfg] = useState<BackupSettings>(() => loadSettings());
+  /** 启动护栏状态：只读保护 / 迁移回退，来自后端 `db_guard_state` */
+  const [guard, setGuard] = useState<DbGuard | null>(null);
   /** 自动备份要读最新配置，但只该在启动时跑一次，所以走 ref 不进依赖数组 */
   const backupRef = useRef(backupCfg);
   useEffect(() => {
@@ -86,6 +89,25 @@ export default function App() {
   /** 按标签 / 题型筛（null = 不限），列表与搜索都吃这两个 */
   const [filterTag, setFilterTag] = useState<string | null>(null);
   const [filterType, setFilterType] = useState<string | null>(null);
+  /**
+   * 列表排序：manual / due / created / updated / wrong / difficulty。
+   * 记在本机，下次打开保持；只有 manual 允许拖拽排序。
+   */
+  const [cardSort, setCardSort] = useState<string>(() => {
+    try {
+      return localStorage.getItem("tiku.cardSort") ?? "manual";
+    } catch {
+      return "manual";
+    }
+  });
+  const changeCardSort = useCallback((value: string) => {
+    setCardSort(value);
+    try {
+      localStorage.setItem("tiku.cardSort", value);
+    } catch {
+      // 隐私模式禁写 localStorage：本次会话仍生效，不影响功能
+    }
+  }, []);
   const searchSeq = useRef(0);
   /** 键盘导航高亮的卡片 */
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -139,12 +161,12 @@ export default function App() {
     async (deckId: string | null) => {
       setLoading(true);
       try {
-        setCards(await api.listCards(deckId, filterTag, filterType));
+        setCards(await api.listCards(deckId, filterTag, filterType, cardSort));
       } finally {
         setLoading(false);
       }
     },
-    [filterTag, filterType],
+    [filterTag, filterType, cardSort],
   );
 
   const refreshWrong = useCallback(async (deckId: string | null) => {
@@ -270,12 +292,13 @@ export default function App() {
    * 很可能已经不存在，所以列表按全库拉，选中项由调用方置空。
    */
   const reloadAll = useCallback(async () => {
-    const [d, s, n, cfg, t] = await Promise.all([
+    const [d, s, n, cfg, t, g] = await Promise.all([
       api.listDecks(),
       api.stats(),
       api.listNotetypes(),
       api.consolidateSettings(),
       api.listTags(),
+      api.guardState(),
     ]);
     setDecks(d);
     setStats(s);
@@ -283,12 +306,27 @@ export default function App() {
     setConsolidateCfg(cfg);
     // 标签清单也要在首屏就拉一次，否则侧栏标签区要等第一次增删改才出现
     setTags(t);
+    setGuard(g);
+    // 回退过的由首屏那次拉取提示，这里不重复
     setCards(await api.listCards(null));
     setQuota(await api.reviewQuota(null));
   }, []);
 
   useEffect(() => {
     (async () => {
+      // 护栏状态先拉：库坏了的话下面那些数据请求全会 reject，
+      // 得先知道「是库坏了」而不是「程序坏了」，才好走只读保护页
+      try {
+        const g = await api.guardState();
+        setGuard(g);
+        if (g.rolledBack) setHint(g.rolledBack);
+        if (g.readOnly) {
+          setLoading(false);
+          return;
+        }
+      } catch {
+        // 状态都拿不到就照常往下走，该报的错由下面兜住
+      }
       try {
         await reloadAll();
       } catch (e) {
@@ -875,6 +913,86 @@ export default function App() {
     setAnchorId(null);
   }, [selected, view, query]);
 
+  /** 恢复备份之后：整个库换了一份，选中项可能已经不存在，全部重来 */
+  const handleRestored = useCallback(() => {
+    setSelected(null);
+    setQuery("");
+    setResults(null);
+    setTokens([]);
+    setSearchDegraded(false);
+    setPicked(new Set());
+    setViewCard(null);
+    setView("deck");
+    void reloadAll().catch((e) => setError(String(e)));
+  }, [reloadAll]);
+
+  // 库坏了：数据请求基本全废，正常界面也拼不出来，单独给一页说明 + 出路。
+  // 顺序必须在 `error` 之前——这时候 `error` 一定是「读库失败」，那只是症状。
+  if (guard?.readOnly) {
+    return (
+      <div
+        data-guard-readonly
+        className="grid h-full place-items-center overflow-auto bg-paper p-6"
+      >
+        <div className="w-full max-w-xl rounded-lg border border-[#e3c4bc] bg-surface p-6">
+          <p className="mb-2 text-[14px] font-medium text-[#8f3a26]">数据库已进入只读保护</p>
+          <p className="mb-3 text-[12.5px] leading-relaxed text-ink-soft">
+            完整性检查没通过，为避免把库写得更坏，这次打开只允许读、不允许写。
+            卡组列表可能加载不全，请不要在这个状态下继续录入。
+          </p>
+          <pre className="mb-3 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-black/[0.04] px-2.5 py-2 text-[11.5px] leading-relaxed text-ink-soft">
+            {guard.integrity ?? guard.migrationError ?? "（没有更多明细）"}
+          </pre>
+          {guard.rolledBack && (
+            <p className="mb-3 text-[12px] leading-relaxed text-ink-soft">{guard.rolledBack}</p>
+          )}
+          <ol className="mb-4 list-decimal space-y-1 pl-4 text-[12px] leading-relaxed text-ink-soft">
+            <li>用最近的备份恢复（覆盖前会自动把当前库另存一份，换错了还能换回来）。</li>
+            <li>恢复成功后这一页会自动退出；如果还停在这里，说明备份本身也有问题。</li>
+            <li>没有可用备份时，先把 data 目录整份复制出来留证，再排查原因。</li>
+          </ol>
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => setBackupOpen(true)}
+              className="rounded-md bg-[#8f3a26] px-3 py-1.5 text-[12px] text-white transition hover:brightness-95"
+            >
+              打开备份
+            </button>
+            <button
+              onClick={() => {
+                void api
+                  .defaultBackupDir()
+                  .then((dir) => api.openFolder(dir))
+                  .catch((e) => setHint(`打不开目录：${e instanceof Error ? e.message : e}`));
+              }}
+              className="rounded-md border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.03]"
+            >
+              打开备份目录
+            </button>
+            <button
+              onClick={() => window.location.reload()}
+              className="rounded-md border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.03]"
+            >
+              重新检查
+            </button>
+          </div>
+        </div>
+        <BackupModal
+          open={backupOpen}
+          settings={backupCfg}
+          deckId={null}
+          deckName={null}
+          notetypes={[]}
+          tags={[]}
+          pickedIds={[]}
+          onChange={setBackupCfg}
+          onRestored={handleRestored}
+          onClose={() => setBackupOpen(false)}
+        />
+      </div>
+    );
+  }
+
   if (error) {
     return (
       <div className="grid h-full place-items-center bg-paper p-6">
@@ -957,6 +1075,34 @@ export default function App() {
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {guard?.readOnly && (
+          <div
+            data-guard-readonly
+            className="flex items-start gap-3 border-b border-[#e3c4bc] bg-[#fdf1ee] px-4 py-2 min-[900px]:px-6"
+          >
+            <div className="min-w-0 flex-1 text-[12px] leading-relaxed text-[#8f3a26]">
+              <p>
+                数据库完整性检查没通过，已进入<strong className="font-medium">只读保护</strong>
+                ：卡片照常能看、能搜、能导出，但任何写入都会被拒绝。
+                {guard.migrationError ? `升级也失败了（${guard.migrationError}）。` : ""}
+              </p>
+              {(guard.integrity || guard.rolledBack) && (
+                <p className="mt-0.5 break-all opacity-75">
+                  {guard.integrity ?? guard.rolledBack}
+                </p>
+              )}
+              <p className="mt-0.5 opacity-75">
+                请到「备份与恢复」用最近的备份恢复；恢复前会自动把当前库另存一份，换错了还能换回来。
+              </p>
+            </div>
+            <button
+              onClick={() => setBackupOpen(true)}
+              className="shrink-0 rounded-md bg-[#8f3a26] px-2.5 py-1 text-[11.5px] text-white transition hover:brightness-95"
+            >
+              打开备份
+            </button>
+          </div>
+        )}
         {cloud?.newer && !cloudDismissed && (
           <div className="flex items-center gap-3 border-b border-[#e6d9c8] bg-[#fbf7f1] px-4 py-2 min-[900px]:px-6">
             <p className="min-w-0 flex-1 truncate text-[12px] text-[#8a6b4f]">
@@ -1006,6 +1152,8 @@ export default function App() {
           filterType={filterType}
           onFilterTag={setFilterTag}
           onFilterType={setFilterType}
+          sort={cardSort}
+          onSort={changeCardSort}
           tags={tags}
           searching={searching}
           quota={quota}
@@ -1018,7 +1166,12 @@ export default function App() {
             setSession({ mode: "mixed", cardId: null, stage: "consolidate" })
           }
           reorderable={
-            view === "deck" && !!selected && !query.trim() && !loading && picked.size === 0
+            view === "deck" &&
+            !!selected &&
+            !query.trim() &&
+            !loading &&
+            picked.size === 0 &&
+            cardSort === "manual"
           }
           onReorder={handleReorder}
           activeId={activeId}
@@ -1072,17 +1225,7 @@ export default function App() {
         tags={tags}
         pickedIds={[...picked]}
         onChange={setBackupCfg}
-        onRestored={() => {
-          setSelected(null);
-          setQuery("");
-          setResults(null);
-          setTokens([]);
-          setSearchDegraded(false);
-          setPicked(new Set());
-          setViewCard(null);
-          setView("deck");
-          void reloadAll().catch((e) => setError(String(e)));
-        }}
+        onRestored={handleRestored}
         onClose={() => setBackupOpen(false)}
       />
 

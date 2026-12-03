@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Check, Layers } from "lucide-react";
+import { ArrowLeft, Check, Layers, Undo2 } from "lucide-react";
 import { api } from "../api";
 import { analysisOf, parseChoice, readConfig } from "../lib/choice";
 import { setClozeStyle, useClozeStyle } from "../lib/prefs";
@@ -80,12 +80,25 @@ export function ReviewScreen({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [tally, setTally] = useState({ again: 0, hard: 0, good: 0 });
+  /**
+   * 上一次评分的现场：撤销时要把进度条、计数、背面状态一起退回去。
+   * 单槽——只支持「撤销最近一次」，连评两次后只能撤最后那次，与 Anki 一致。
+   */
+  const [lastGrade, setLastGrade] = useState<{
+    cardId: string;
+    gid: number;
+    idx: number;
+    rating: Rating;
+  } | null>(null);
   /** 阶段二可出的错题数（本轮结束后再查一次，比进会话时的旧值准） */
   const [wrongLeft, setWrongLeft] = useState(0);
   /** 用户主动跳过巩固，本次会话不再自动跳转 */
   const [skipped, setSkipped] = useState(false);
 
   const shownAt = useRef(Date.now());
+  /** `grade` 的依赖里不含 idx，用 ref 取「评分发生在第几张」 */
+  const idxRef = useRef(0);
+  idxRef.current = idx;
   const clozeStyle = useClozeStyle();
 
   useEffect(() => {
@@ -182,6 +195,13 @@ export function ReviewScreen({
       const duration = Date.now() - shownAt.current;
       try {
         await api.gradeReview(card.card_id, card.cloze_gid, rating, duration);
+        // 记下现场，供 Ctrl+Z 撤销（单槽：只撤最近一次）
+        setLastGrade({
+          cardId: card.card_id,
+          gid: card.cloze_gid,
+          idx: idxRef.current,
+          rating,
+        });
         setTally((t) => ({ ...t, [rating]: t[rating] + 1 }));
         setIdx((i) => i + 1);
         setRevealed(false);
@@ -196,6 +216,36 @@ export function ReviewScreen({
     },
     [card, busy],
   );
+
+  /** 撤销最近一次评分：调度回滚由后端做，这里只把界面退回去 */
+  const undo = useCallback(async () => {
+    if (!lastGrade || busy) return;
+    setBusy(true);
+    try {
+      const out = await api.undoGrade(lastGrade.cardId, lastGrade.gid);
+      if (!out) {
+        setLastGrade(null);
+        setError("没有可撤销的评分记录（可能已被撤销过）");
+        return;
+      }
+      setTally((t) => ({
+        ...t,
+        [lastGrade.rating]: Math.max(0, t[lastGrade.rating] - 1),
+      }));
+      setIdx(lastGrade.idx);
+      // 回到「刚看完背面」的状态，可以直接重评；不回到正面再点一次
+      setRevealed(true);
+      setOpened(new Set());
+      setOpenedRegions(new Set());
+      setLastGrade(null);
+      setError(null);
+      shownAt.current = Date.now();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [lastGrade, busy]);
 
   // 本轮出完后再查一次错题量：阶段一里评「重来」会让它变大
   useEffect(() => {
@@ -228,6 +278,12 @@ export function ReviewScreen({
         onExit();
         return;
       }
+      // 撤销放在 finished 之前：最后一张评错了也要能退回来
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        void undo();
+        return;
+      }
       if (finished || !card) return;
       if (e.key === " " || e.key === "Enter") {
         e.preventDefault();
@@ -243,7 +299,7 @@ export function ReviewScreen({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [card, revealed, finished, grade, onExit]);
+  }, [card, revealed, finished, grade, onExit, undo]);
 
   const progress = total > 0 ? Math.min(1, idx / total) : 0;
   const isQuiz = !practiceCardId && !!quizCount;
@@ -380,6 +436,19 @@ export function ReviewScreen({
                   </div>
                 ))}
               </div>
+            )}
+
+            {/* 最后一张评错了也得能救：结束页这里给一个显式入口 */}
+            {lastGrade && total > 0 && (
+              <button
+                onClick={() => void undo()}
+                disabled={busy}
+                data-undo-grade
+                className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-line py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.035] disabled:opacity-50"
+              >
+                <Undo2 size={12} strokeWidth={1.8} />
+                撤销最后一次评分（{RATINGS.find((r) => r.key === lastGrade.rating)?.label}）
+              </button>
             )}
 
             {wrongLeft > 0 && onConsolidate && (
@@ -547,8 +616,22 @@ export function ReviewScreen({
                 })}
               </div>
             )}
+
+            {lastGrade && (
+              <button
+                onClick={() => void undo()}
+                disabled={busy}
+                data-undo-grade
+                title="撤销后这张卡会回到刚看完背面的状态，可以重新评"
+                className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-line py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.035] disabled:opacity-50"
+              >
+                <Undo2 size={12} strokeWidth={1.8} />
+                撤销上一次评分（{RATINGS.find((r) => r.key === lastGrade.rating)?.label}）
+              </button>
+            )}
+
             <p className="mt-2 text-center text-[11px] text-ink-faint">
-              1 重来 · 2 模糊 · 3 记住 · Esc 退出
+              1 重来 · 2 模糊 · 3 记住 · Ctrl+Z 撤销 · Esc 退出
             </p>
           </div>
         </footer>

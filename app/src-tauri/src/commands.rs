@@ -1,5 +1,6 @@
 use crate::consolidate;
 use crate::db::{self, CardSummary, Db, DeckNode, DeckStats, NotetypeInfo};
+use crate::guard;
 use crate::review;
 use crate::search;
 use crate::srs;
@@ -28,19 +29,22 @@ pub fn create_deck(
     db::create_deck(&conn, &name, parent_id.as_deref()).map_err(|e| e.to_string())
 }
 
-/// 卡片列表。`tag` / `notetype_type` 为筛选条件（null = 不限）。
+/// 卡片列表。`tag` / `notetype_type` 为筛选条件（null = 不限），
+/// `sort` 为排序（manual / due / created / updated / wrong / difficulty，未知回落到 manual）。
 #[tauri::command]
 pub fn list_cards(
     db: State<Db>,
     deck_id: Option<String>,
     tag: Option<String>,
     notetype_type: Option<String>,
+    sort: Option<String>,
 ) -> Result<Vec<CardSummary>, String> {
     let conn = lock(&db)?;
     let filter = db::CardFilter {
         deck_id,
         tag,
         notetype_type,
+        sort,
     };
     db::list_cards_filtered(&conn, &filter).map_err(|e| e.to_string())
 }
@@ -191,6 +195,7 @@ pub fn search_cards(
         deck_id,
         tag,
         notetype_type,
+        ..Default::default()
     };
     search::search(&conn, query, &filter, limit.unwrap_or(200)).map_err(|e| e.to_string())
 }
@@ -420,6 +425,17 @@ pub fn grade_review(
     .map_err(|e| e.to_string())
 }
 
+/// 撤销该复习单元最近一次评分。`None` = 没有可撤销的记录。
+#[tauri::command]
+pub fn undo_grade(
+    db: State<Db>,
+    card_id: String,
+    cloze_gid: Option<i64>,
+) -> Result<Option<review::UndoOutcome>, String> {
+    let conn = lock(&db)?;
+    review::undo_last_grade(&conn, &card_id, cloze_gid.unwrap_or(-1))
+}
+
 // ---------------- 错题巩固 ----------------
 
 /// 错题巩固队列：只含 wrong_count > 0 的复习单元，按错误次数降序。
@@ -620,13 +636,37 @@ pub fn restore_backup(
 ) -> Result<crate::backup::RestoreResult, String> {
     let mut conn = lock(&db)?;
     let data = crate::data_dir();
-    crate::backup::restore_from(
+    // 只读保护模式下也要能恢复：恢复本身就是唯一的出路，
+    // 不先解锁的话 `restore_from` 里的「恢复前快照」会被 query_only 挡下。
+    guard::unlock_read_only(&conn);
+    let out = crate::backup::restore_from(
         &mut conn,
         &data.join("tiku.db"),
         std::path::Path::new(&path),
         &data.join("backups"),
         &crate::media::media_dir(),
-    )
+    )?;
+    // 换进来的是另一份库：护栏状态整体重算，别再挂着上一份的提示
+    if let Ok(mut st) = db.1.lock() {
+        *st = guard::GuardState {
+            version: guard::user_version(&conn).unwrap_or(0),
+            ..Default::default()
+        };
+        if let Some(detail) = db::recheck(&conn) {
+            st.read_only = true;
+            st.integrity = Some(detail);
+        }
+    }
+    Ok(out)
+}
+
+/// 启动护栏状态：是否只读保护、迁移有没有回退、完整性明细。
+#[tauri::command]
+pub fn db_guard_state(db: State<Db>) -> Result<guard::GuardState, String> {
+    db.1
+        .lock()
+        .map(|s| s.clone())
+        .map_err(|e| format!("db lock failed: {e}"))
 }
 
 #[tauri::command]

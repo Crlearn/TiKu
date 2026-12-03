@@ -1151,11 +1151,18 @@ pub fn restore_from(
     let safety_dir = unique_dir(safety_base, &format!("恢复前-{stamp_now}"));
     fs::create_dir_all(&safety_dir).map_err(|e| format!("建恢复前备份目录失败：{e}"))?;
     let safety_db = safety_dir.join("tiku.db");
-    conn.execute(
-        "VACUUM INTO ?1",
-        params![safety_db.to_string_lossy().to_string()],
-    )
-    .map_err(|e| format!("恢复前备份当前库失败，已中止：{e}"))?;
+    let vacuum_failed = conn
+        .execute(
+            "VACUUM INTO ?1",
+            params![safety_db.to_string_lossy().to_string()],
+        )
+        .is_err();
+    if vacuum_failed {
+        // 当前库已经坏了（唯一需要恢复的场景），VACUUM 必然失败。
+        // 不能因为「存不下现场」把唯一出路堵死：退化成原样拷贝，坏库本身也是证据。
+        fs::copy(db_path, &safety_db)
+            .map_err(|e| format!("恢复前留存现场失败（VACUUM 与拷贝都失败），已中止：{e}"))?;
+    }
 
     // 2. 让出句柄 → 清掉旧 WAL → 覆盖 → 重新打开
     //

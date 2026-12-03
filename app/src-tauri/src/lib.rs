@@ -4,6 +4,7 @@ mod commands;
 mod consolidate;
 mod content;
 mod db;
+mod guard;
 mod media;
 mod render;
 mod review;
@@ -31,6 +32,15 @@ pub(crate) fn data_dir() -> PathBuf {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // 必须第一个注册：第二个实例起来时，插件会先把参数转给已有实例再退出，
+        // 晚了的话别的插件可能已经在同一个库上开了连接。
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let path = data_dir().join("tiku.db");
@@ -71,6 +81,8 @@ pub fn run() {
             commands::quiz_pool_count,
             commands::review_preview,
             commands::grade_review,
+            commands::undo_grade,
+            commands::db_guard_state,
             commands::consolidate_queue,
             commands::consolidate_result,
             commands::consolidate_settings,

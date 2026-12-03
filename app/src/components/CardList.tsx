@@ -73,6 +73,9 @@ interface Props {
   filterType?: string | null;
   onFilterTag?: (tag: string | null) => void;
   onFilterType?: (type: string | null) => void;
+  /** 列表排序（manual / due / created / updated / wrong / difficulty），null = 手排 */
+  sort?: string;
+  onSort?: (sort: string) => void;
   tags?: TagStat[];
 }
 
@@ -196,6 +199,8 @@ export function CardList({
   filterType = null,
   onFilterTag,
   onFilterType,
+  sort = "manual",
+  onSort,
   tags = [],
 }: Props) {
   const searchMode = query.trim().length > 0;
@@ -570,6 +575,26 @@ export function CardList({
                     #{t.tag}（{t.count}）
                   </option>
                 ))}
+              </select>
+
+              {/* 排序：非手排会禁用拖拽，避免「拖着拖着顺序又跳回去」 */}
+              <select
+                value={sort ?? "manual"}
+                onChange={(e) => onSort?.(e.target.value)}
+                title={sort && sort !== "manual" ? "当前按此排序，拖拽排序已停用" : "列表排序"}
+                data-sort
+                className={`rounded border bg-transparent px-1 py-0.5 text-[11.5px] outline-none transition ${
+                  sort && sort !== "manual"
+                    ? "border-accent/50 text-accent"
+                    : "border-line text-ink-soft hover:border-[#d8cfc2]"
+                }`}
+              >
+                <option value="manual">手动顺序</option>
+                <option value="due">按到期日</option>
+                <option value="created">按创建时间</option>
+                <option value="updated">按更新时间</option>
+                <option value="wrong">按错误次数</option>
+                <option value="difficulty">按难度（易→难）</option>
               </select>
             </div>
           )}

@@ -75,6 +75,14 @@
 13. `move_deck` 路径要显式补前导 `/`（漏了得到 `id/` 而非 `/id/`）；批量搬后代要 `WHERE id <> ?` 排除自己。
 14. usvg 自动补 xmlns（MathJax 有时不带，usvg 判非法）；非法 SVG 返回 Err，非法几何宽容处理。
 
+15. `PRAGMA journal_mode=WAL` 会返回结果行，用 `execute`/`pragma_update` 会报 `Execute returned results`（还看不出跟 WAL 有关）；必须 `query_row` 取返回值。内存库返回 `memory`，正好兼容 `detach` 后的空连接。
+16. `VACUUM INTO` 的目标文件已存在时直接报 `output file already exists`；而迁移快照名若只用秒级时间戳，同一秒内「回退 → 立刻重试」就会撞名。文件名补一段 uuid。
+17. `PRAGMA query_only=ON` 是只读保护最省事的实现（读/搜/导出全照常，写被 SQLite 拒绝），但它同样挡住 `VACUUM INTO`——只读模式下恢复备份必须先 `query_only=OFF`，否则「唯一的出路」自己被锁死。
+18. 回退到快照后不能走 `db::reopen`（那里面带 `migrate`），否则刚回退又立刻重跑失败的那一步；要单独的 `reopen_raw`：只换连接、不迁移。
+19. `tauri-plugin-single-instance` 必须第一个注册；晚了别的插件可能已在同一个库上开了连接。第二实例的回调里 `unminimize → show → set_focus` 三步都要做，只 `set_focus` 对最小化窗口无效。
+20. 恢复备份的「恢复前快照」用的是 `VACUUM INTO`，而**需要恢复的场景基本都是库已经坏了**——VACUUM 必然失败，于是唯一的出路被自己堵死（实测报「恢复前备份当前库失败，已中止：database disk image is malformed」）。VACUUM 失败要退化成原样 `fs::copy` 留证，不能中止。
+21. 坏库的 `user_version` 读出来是 0（`PRAGMA user_version` 在损坏页上取不到），别把它当「新库」去建表——所以完整性检查必须排在迁移之前。
+
 ## 八. 云同步（WebDAV / 百度网盘）
 
 1. 百度硬约束：只读写 `/apps/<应用>/` 目录；分片 4 MB（precreate 要每片 MD5）；dlink 下载 >20MB 必须带 `User-Agent: pan.baidu.com`；错误看 body 的 `errno`（-9/31066 不存在当成功）。

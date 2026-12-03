@@ -47,6 +47,12 @@
   侧栏「卡片总数 / 待新学 / 待复习」改可点（分别跳全部卡片、new 模式、review 模式）；卡组名双击即改名（与右键菜单共用同一弹窗）；
   列表 / 网格视图切换（`localStorage["tiku.cardView"]`，网格下禁用拖拽排序）。
   打包脚本 `app/scripts/bundle.mjs`（`npm run bundle`，根目录 `build-nsis.bat` 可双击）：查 exe 占用 → 清旧安装包与 dist → 打包 → 列产物
+- [x] **撤销评分 + 列表排序**（2026-12-02 深夜）：v8 迁移给 `review_log` 补 before 快照（due / repetitions / lapses /
+  wrong_count / first_seen_at，幂等加列）；`review::undo_last_grade` 用最后一条日志整体回写 `review` 并把该日志标
+  `deleted = 1`，旧版本日志缺列时拒绝撤销而不是猜值。复习页评分后出「撤销上一次评分」+ `Ctrl+Z`，结束页也能撤
+  （最后一张评错可救），进度与三档计数一起退回、回到刚看完背面的状态。列表排序：`list_cards` 增加 `sort`
+  （manual / due / created / updated / wrong / difficulty，未知回落手排；到期只认已学单元、未学排最后），
+  非手动排序时禁用拖拽；偏好存 `localStorage["tiku.cardSort"]`。后端 125 项、前端 136 项测试全绿。
 
 ## P0-A-1 剩余
 
@@ -105,6 +111,7 @@
 - `.apkg` 导出按讨论延后到 P1，P0 只做 CSV / JSON
 - mathjax-full 的 `components/version.js` 里有 `eval('require')`，vite 构建会报 EVAL 警告——是上游代码，
   不影响运行（引擎已拆成按需 chunk，见下条），忽略即可
+- **`crate-type` 已去掉 `staticlib`**：目标平台收窄为 Windows + 安卓，`staticlib` 只有 iOS 需要，而它每次构建产出约 916 MB 的 `app_lib.lib`。改回 iOS 时把 `"staticlib"` 加回 `Cargo.toml`。另外 `target/debug/build/app/<哈希>/out/` 每次构建都存一份完整产物副本、指纹随环境变量变化且从不回收，排障时反复改 `PATH` / `RC` / `RUST_BACKTRACE` 会攒出几十个目录（2026-12-03 清出 6.8 GB）
 - **并行编译会卡死**：本机 `cargo` 默认并行时出现过 rustc 全部停等、CPU 归零、挂 20 分钟以上的现象。用 `-j 1` 或 `CARGO_BUILD_JOBS=1` 可稳定通过
 - **增量编译会卡死（更隐蔽）**：`target/debug/incremental` 累积到 1.5GB 后，`cargo build/test` 出现 rustc 长跑、CPU 约 1%、IO 几乎为零、日志停在 `Compiling app` 不动，挂 6~9 分钟仍无进展。设 `CARGO_INCREMENTAL=0` 后同样的改动几十秒完成。日常编译建议直接带上这个变量
 - **跑测试前先关 `tauri dev`**：dev 会 watch 文件并在每次保存时重编，和 `cargo test` 抢同一个 target 目录锁，两边都变慢
