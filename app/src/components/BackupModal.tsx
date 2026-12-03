@@ -34,6 +34,7 @@ import type {
   ExportPreview,
   ExportProgress,
   NotetypeInfo,
+  ImportOutcome,
   SyncDir,
   TagStat,
   TikuPackEntry,
@@ -93,6 +94,16 @@ export function BackupModal({
   const [packNotice, setPackNotice] = useState<Notice>(null);
   /** 已经检查过、等用户确认的包 */
   const [packInfo, setPackInfo] = useState<TikuPackInfo | null>(null);
+
+  /** 合并导入：目录里已有的 JSON 导出、正在做的事、检查结果 */
+  const [exports, setExports] = useState<TikuPackEntry[]>([]);
+  const [importPath, setImportPath] = useState("");
+  const [importBusy, setImportBusy] = useState<"" | "inspect" | "apply">("");
+  const [importNotice, setImportNotice] = useState<Notice>(null);
+  /** 已经检查过、等用户确认的合并计划 */
+  const [importPlan, setImportPlan] = useState<ImportOutcome | null>(null);
+  /** 重复的卡也照样导（「保留两份」） */
+  const [keepDup, setKeepDup] = useState(false);
   const [scope, setScope] = useState<"all" | "deck" | "picked">("all");
   /** 导出五开关里除范围之外的四个 */
   const [expTypes, setExpTypes] = useState<string[]>([]);
@@ -166,6 +177,10 @@ export function BackupModal({
         const target = settings.dir.trim() || fallback;
         setBackups(await api.listBackups(target));
         setPacks(await api.listTikuPacks(target));
+        const exps = await api.listExportFiles(target);
+        setExports(exps);
+        // 默认选中最新的那份导出，少点一次
+        setImportPath((prev) => prev || exps[0]?.path || "");
         setSyncDirs(await api.detectSyncDirs());
       } catch (e) {
         setNotice({ kind: "err", text: e instanceof Error ? e.message : String(e) });
@@ -617,6 +632,69 @@ export function BackupModal({
   }, [packInfo, packBusy, onRestored, refresh, refreshPacks, dir]);
 
   /**
+   * 合并导入：检查与执行是两条命令，中间隔着确认框。
+   *
+   * 检查会真的跑一遍「会新建什么」，所以勾选「保留两份」之后必须重算——
+   * 那个开关直接改变卡片数量，拿旧的数字去执行会跟用户看到的不一致。
+   */
+  const runImportInspect = useCallback(
+    async (keep: boolean) => {
+      if (!importPath || importBusy) return;
+      setImportBusy("inspect");
+      setImportNotice(null);
+      setImportPlan(null);
+      try {
+        const out = await api.inspectImport(importPath, keep);
+        if (out.plan.problems.length > 0) {
+          setImportNotice({
+            kind: "err",
+            text: `不能导入：${out.plan.problems.join("；")}`,
+          });
+          return;
+        }
+        setImportPlan(out);
+      } catch (e) {
+        setImportNotice({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+      } finally {
+        setImportBusy("");
+      }
+    },
+    [importPath, importBusy],
+  );
+
+  const runImportApply = useCallback(async () => {
+    if (!importPlan || importBusy) return;
+    setImportBusy("apply");
+    setImportNotice(null);
+    try {
+      const out = await api.importMerge(importPlan.plan.path, keepDup);
+      const r = out.report;
+      const parts = [`已导入 ${r.cardsAdded} 张卡`];
+      if (r.cardsSkipped > 0) parts.push(`${r.cardsSkipped} 张重复已跳过`);
+      if (r.decksCreated > 0) parts.push(`新建 ${r.decksCreated} 个卡组`);
+      if (r.notetypesCreated > 0) parts.push(`新建 ${r.notetypesCreated} 个题型`);
+      const missing =
+        r.missingMedia.length > 0
+          ? `。另有 ${r.missingMedia.length} 张图本机没有，对应卡片会缺图`
+          : "";
+      setImportNotice({ kind: "ok", text: parts.join("，") + missing });
+      setImportPlan(null);
+      // 卡片、卡组、标签都变了，让上层重拉
+      onRestored?.();
+      await refresh(dir);
+    } catch (e) {
+      // 后端整批一个事务，失败时库里一个字节没动，所以可以这么说
+      setImportPlan(null);
+      setImportNotice({
+        kind: "err",
+        text: `导入失败，现有数据未改动：${e instanceof Error ? e.message : String(e)}`,
+      });
+    } finally {
+      setImportBusy("");
+    }
+  }, [importPlan, importBusy, keepDup, onRestored, refresh, dir]);
+
+  /**
    * 恢复：拿一份备份覆盖当前库。
    *
    * 后端会先给当前库做一份 `恢复前-…` 快照再覆盖，所以这里只需要二次确认，
@@ -959,6 +1037,168 @@ export function BackupModal({
                   </li>
                 ))}
               </ul>
+            )}
+          </section>
+
+          {/* 合并导入：把一份 JSON 导出并进来，现有数据不动 */}
+          <section className="mt-4 border-t border-line pt-3.5" data-import-section>
+            <div className="flex flex-wrap items-baseline gap-x-2">
+              <p className="text-[11.5px] tracking-wide text-ink-faint">从导出文件导入（合并）</p>
+              <span className="text-[11px] text-ink-faint">
+                并进当前库，同名卡组自动合并；重复的卡按内容识别
+              </span>
+            </div>
+
+            {exports.length === 0 ? (
+              <p className="mt-2 text-[11.5px] leading-relaxed text-ink-faint">
+                导出目录里还没有 JSON 导出。先在上面「导出」里导一份（勾上富文本才无损），
+                或直接用 .tiku 题库包整库替换。
+              </p>
+            ) : (
+              <>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <select
+                    data-import-select
+                    value={importPath}
+                    onChange={(e) => {
+                      setImportPath(e.target.value);
+                      setImportPlan(null);
+                      setImportNotice(null);
+                    }}
+                    className="min-w-0 max-w-full flex-1 rounded-md border border-line bg-surface px-2 py-1.5 text-[12px] text-ink"
+                  >
+                    {exports.map((f) => (
+                      <option key={f.path} value={f.path}>
+                        {f.name}（{formatBytes(f.bytes)}）
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    data-import-inspect
+                    onClick={() => void runImportInspect(keepDup)}
+                    disabled={!importPath || importBusy !== ""}
+                    className="flex items-center gap-1 rounded-md border border-line px-2.5 py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.03] disabled:opacity-40"
+                  >
+                    {importBusy === "inspect" ? (
+                      <Loader2 size={12} className="animate-spin" strokeWidth={1.9} />
+                    ) : (
+                      <Upload size={12} strokeWidth={1.8} />
+                    )}
+                    检查
+                  </button>
+                </div>
+
+                {importNotice && (
+                  <p
+                    data-import-notice
+                    className={`mt-2 break-all text-[11.5px] leading-relaxed ${
+                      importNotice.kind === "ok" ? "text-ink-soft" : "text-accent"
+                    }`}
+                  >
+                    {importNotice.text}
+                  </p>
+                )}
+
+                {importPlan && (
+                  <div
+                    data-import-confirm
+                    className="mt-2 rounded-md border border-[#e2d3b3] bg-[#fdf8ec] px-2.5 py-2 text-[11.5px] leading-relaxed text-[#8a6a1f]"
+                  >
+                    <p>
+                      将写入 <span className="tabular-nums">{importPlan.plan.cardsNew}</span> 张卡
+                      {importPlan.plan.cardsDuplicate > 0 && (
+                        <>
+                          ，其中{" "}
+                          <span className="tabular-nums">{importPlan.plan.cardsDuplicate}</span>{" "}
+                          张与本地内容重复
+                        </>
+                      )}
+                      ；卡组新建{" "}
+                      <span className="tabular-nums">{importPlan.plan.decksNew}</span> 个、复用{" "}
+                      <span className="tabular-nums">{importPlan.plan.decksReused}</span> 个
+                      {importPlan.plan.notetypesNew > 0 && (
+                        <>
+                          ，题型新建{" "}
+                          <span className="tabular-nums">{importPlan.plan.notetypesNew}</span> 个
+                        </>
+                      )}
+                      。
+                      {importPlan.plan.exportedAtText && (
+                        <>导出时间 {importPlan.plan.exportedAtText}。</>
+                      )}
+                    </p>
+
+                    {importPlan.plan.perDeck.length > 1 && (
+                      <ul className="mt-1 max-h-24 overflow-y-auto opacity-80">
+                        {importPlan.plan.perDeck.slice(0, 12).map((d) => (
+                          <li key={d.label} className="tabular-nums">
+                            · {d.label}：{d.newCards} 张
+                            {d.duplicateCards > 0 ? `（重复 ${d.duplicateCards}）` : ""}
+                          </li>
+                        ))}
+                        {importPlan.plan.perDeck.length > 12 && (
+                          <li>· 另有 {importPlan.plan.perDeck.length - 12} 个卡组…</li>
+                        )}
+                      </ul>
+                    )}
+
+                    {importPlan.plan.notes.length > 0 && (
+                      <ul className="mt-1 opacity-80">
+                        {importPlan.plan.notes.map((n) => (
+                          <li key={n}>· {n}</li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <label className="mt-1.5 flex cursor-pointer items-center gap-1.5">
+                      <input
+                        data-import-keep-dup
+                        type="checkbox"
+                        checked={keepDup}
+                        onChange={(e) => {
+                          const v = e.target.checked;
+                          setKeepDup(v);
+                          // 数量会变，必须按新开关重算一遍再让用户确认
+                          void runImportInspect(v);
+                        }}
+                        className="accent-[#8a6a1f]"
+                      />
+                      重复的也导入（保留两份）
+                    </label>
+
+                    {importPlan.plan.cardsNew === 0 && importPlan.plan.decksNew === 0 ? (
+                      // 一条都不会写：留在那儿点一下什么都不发生，比没有按钮更糟
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <span className="opacity-80">这份文件的内容本地都有了，没有需要导入的。</span>
+                        <button
+                          onClick={() => setImportPlan(null)}
+                          className="text-[11.5px] text-[#8a6a1f]/80 transition hover:underline"
+                        >
+                          关闭
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <button
+                          data-import-apply
+                          onClick={() => void runImportApply()}
+                          disabled={importBusy !== ""}
+                          className="rounded bg-[#8a6a1f] px-2.5 py-1 text-[11.5px] text-white transition hover:brightness-95 disabled:opacity-40"
+                        >
+                          {importBusy === "apply" ? "导入中…" : "确认合并"}
+                        </button>
+                        <button
+                          onClick={() => setImportPlan(null)}
+                          disabled={importBusy !== ""}
+                          className="text-[11.5px] text-[#8a6a1f]/80 transition hover:underline disabled:opacity-40"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </section>
 

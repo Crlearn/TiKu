@@ -457,3 +457,48 @@ export interface TikuImportResult {
   dbBytes: number;
   fromSchema: number;
 }
+
+// ---------------- 合并导入（P0-4） ----------------
+
+export interface ImportDeckPlan {
+  /** 「父 / 子」形式的名字路径 */
+  label: string;
+  newCards: number;
+  duplicateCards: number;
+}
+
+/** 导入预检结果：所有数字在写库之前算出来，确认框直接用它 */
+export interface ImportPlan {
+  path: string;
+  bytes: number;
+  format: string;
+  /** 关掉富文本的导出，公式与加粗会丢 */
+  isFlat: boolean;
+  schemaVersion: number;
+  exportedAtText: string | null;
+  decksTotal: number;
+  decksNew: number;
+  decksReused: number;
+  notetypesNew: number;
+  cardsTotal: number;
+  cardsNew: number;
+  cardsDuplicate: number;
+  perDeck: ImportDeckPlan[];
+  /** 非空即不允许导入 */
+  problems: string[];
+  notes: string[];
+}
+
+export interface ImportReport {
+  cardsAdded: number;
+  cardsSkipped: number;
+  decksCreated: number;
+  notetypesCreated: number;
+  /** 引用了但本机没有的图片 id */
+  missingMedia: string[];
+}
+
+export interface ImportOutcome {
+  plan: ImportPlan;
+  report: ImportReport;
+}

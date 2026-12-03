@@ -64,7 +64,7 @@ impl Source {
 ///
 /// `APPDATA` 之类环境变量可能带着正斜杠，`display()` 会把两种分隔符混在一行里，
 /// 提示条上看着像两个不同的路径。
-fn show(p: &Path) -> String {
+pub(crate) fn show(p: &Path) -> String {
     let s = p.to_string_lossy().into_owned();
     #[cfg(windows)]
     {

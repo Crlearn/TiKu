@@ -554,10 +554,9 @@ pub fn export_preview(
 /// 默认备份目录：`<data>/backups`（跟着数据库走，整个 TiKu 文件夹拷走就全带上了）
 #[tauri::command]
 pub fn default_backup_dir() -> String {
-    crate::data_dir()
-        .join("backups")
-        .to_string_lossy()
-        .into_owned()
+    // 走 paths::show：`TIKU_DATA_DIR` 可能带正斜杠，直接拼出来是
+    // 「D:/a/b\backups」这种两种分隔符混在一行的样子，界面上看着像两个路径
+    crate::paths::show(&crate::data_dir().join("backups"))
 }
 
 /// 本机已存在的网盘同步目录，界面上一键填入用。
@@ -732,6 +731,59 @@ pub fn inspect_tiku_pack(path: String) -> Result<crate::portable::PackInfo, Stri
 #[tauri::command]
 pub fn open_folder(path: String) -> Result<(), String> {
     tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| e.to_string())
+}
+
+// ---------------- 合并导入（P0-4） ----------------
+
+/// `<dir>/导出/` 下已有的 JSON 导出，导入时当来源选。
+#[tauri::command]
+pub fn list_export_files(dir: String) -> Vec<crate::portable::PackEntry> {
+    crate::importer::list_exports(std::path::Path::new(&dir))
+}
+
+/// 预检：只算「会新建多少、哪些重复」，不写库。确认框的数字全从这里来。
+#[tauri::command]
+pub fn inspect_import(
+    db: State<Db>,
+    path: String,
+    keep_duplicates: bool,
+) -> Result<crate::importer::Outcome, String> {
+    let conn = lock(&db)?;
+    let source = crate::importer::Source::read(std::path::Path::new(&path))?;
+    crate::importer::inspect(
+        &conn,
+        &source,
+        crate::importer::Options { keep_duplicates },
+    )
+}
+
+/// 合并导入。整批一个事务：中途任何一条失败全部回滚，现有数据一个字节不动。
+#[tauri::command]
+pub fn import_merge(
+    db: State<Db>,
+    path: String,
+    keep_duplicates: bool,
+) -> Result<crate::importer::Outcome, String> {
+    let conn = lock(&db)?;
+    if db.1.lock().map(|s| s.read_only).unwrap_or(false) {
+        return Err("数据库正在只读保护中，不能导入。请先在备份面板恢复一份完好的库".to_string());
+    }
+    let source = crate::importer::Source::read(std::path::Path::new(&path))?;
+    let opt = crate::importer::Options { keep_duplicates };
+
+    // 先预检一遍：致命问题（结构版本太新、文件不完整）在开事务之前就拦住，
+    // 免得事务里写了一半才发现要回滚
+    let pre = crate::importer::inspect(&conn, &source, opt)?;
+    if !pre.plan.problems.is_empty() {
+        return Err(pre.plan.problems.join("；"));
+    }
+
+    // 事务：`apply` 里任何一步返回 Err，Transaction 被 drop 时自动回滚。
+    // 媒体不在事务范围内——合并只引用本机已有的图，不写新媒体文件。
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let out = crate::importer::apply(&tx, &source, opt)?;
+    tx.commit().map_err(|e| format!("提交失败，已回滚：{e}"))?;
+    Ok(out)
 }
 
 // ---------------- 云同步（WebDAV） ----------------

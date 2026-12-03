@@ -907,23 +907,43 @@ pub fn create_card_with_config(
 ) -> rusqlite::Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
-    let sort_key = key_after(card_max_key(conn, deck_id)?.as_deref());
-    let fields_str = serde_json::to_string(&fields).unwrap_or_else(|_| "{}".into());
-    let tags_str = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
-    let config_str = serde_json::to_string(&config).unwrap_or_else(|_| "{}".into());
-    let gids = review_gids(conn, notetype_id, &fields)?;
 
     let tx = conn.unchecked_transaction()?;
-    tx.execute(
+    insert_card_row(&tx, &id, deck_id, notetype_id, &fields, &tags, &config, now)?;
+    tx.commit()?;
+
+    Ok(id)
+}
+
+/// 插入一张卡（含调度单元与全文索引），**不开事务**——由调用方决定事务边界。
+///
+/// 建卡与合并导入都走这里：导入要把整批塞进一个大事务，`create_card_with_config`
+/// 内部那个事务在大事务里会报「cannot start a transaction within a transaction」。
+pub(crate) fn insert_card_row(
+    conn: &Connection,
+    id: &str,
+    deck_id: &str,
+    notetype_id: &str,
+    fields: &serde_json::Value,
+    tags: &[String],
+    config: &serde_json::Value,
+    now: i64,
+) -> rusqlite::Result<()> {
+    // sort_key 每次都现取：同一批导入的卡要按顺序依次排到卡组末尾
+    let sort_key = key_after(card_max_key(conn, deck_id)?.as_deref());
+    let fields_str = serde_json::to_string(fields).unwrap_or_else(|_| "{}".into());
+    let tags_str = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
+    let config_str = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());
+    let gids = review_gids(conn, notetype_id, fields)?;
+
+    conn.execute(
         "INSERT INTO card (id, deck_id, notetype_id, fields, tags, config, sort_key, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
         params![id, deck_id, notetype_id, fields_str, tags_str, config_str, sort_key, now],
     )?;
-    insert_review_units(&tx, &id, &gids, now)?;
-    search::upsert(&tx, &id, &fields, &tags)?;
-    tx.commit()?;
-
-    Ok(id)
+    insert_review_units(conn, id, &gids, now)?;
+    search::upsert(conn, id, fields, &tags.to_vec())?;
+    Ok(())
 }
 
 pub fn list_notetypes(conn: &Connection) -> rusqlite::Result<Vec<NotetypeInfo>> {

@@ -89,7 +89,7 @@ pub fn read_bytes(dir: &Path, id: &str) -> Result<Vec<u8>, String> {
 
 /// 从任意 JSON 值里找 `asset:<uuid.ext>` 引用。老卡的 fields 是纯字符串，
 /// 新卡是 doc JSON，两种都可能在任意层出现，所以递归扫字符串而不是按字段名取。
-fn collect_asset_ids(v: &serde_json::Value, out: &mut HashSet<String>) {
+pub(crate) fn collect_asset_ids(v: &serde_json::Value, out: &mut HashSet<String>) {
     match v {
         serde_json::Value::String(s) => {
             let mut rest = s.as_str();

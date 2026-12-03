@@ -12,6 +12,7 @@ import type {
   DbGuard,
   DeckNode,
   DirInfo,
+  ImportOutcome,
   DeckLimits,
   DeckStats,
   ExportOptions,
@@ -196,6 +197,17 @@ export const api = {
     invoke<ExportPreview>("export_preview", { options }),
   /** 用一份备份文件夹覆盖当前库；会先自动备份当前库 */
   restoreBackup: (path: string) => invoke<RestoreResult>("restore_backup", { path }),
+  // ---- 合并导入（P0-4）----
+  /** `<dir>/导出/` 下已有的 JSON 导出 */
+  listExportFiles: (dir: string) =>
+    invoke<TikuPackEntry[]>("list_export_files", { dir }),
+  /** 预检：只算会新建多少、哪些重复，不写库 */
+  inspectImport: (path: string, keepDuplicates: boolean) =>
+    invoke<ImportOutcome>("inspect_import", { path, keepDuplicates }),
+  /** 合并导入：整批一个事务，失败全部回滚 */
+  importMerge: (path: string, keepDuplicates: boolean) =>
+    invoke<ImportOutcome>("import_merge", { path, keepDuplicates }),
+
   /** 启动护栏状态：只读保护 / 迁移回退 / 完整性明细 */
   guardState: () => invoke<DbGuard>("db_guard_state"),
   /** 数据目录是从哪解析出来的（位置文件丢了会带上 warning） */

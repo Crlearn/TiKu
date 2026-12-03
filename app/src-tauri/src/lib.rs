@@ -5,6 +5,7 @@ mod consolidate;
 mod content;
 mod db;
 mod guard;
+mod importer;
 mod media;
 mod paths;
 mod portable;
@@ -82,6 +83,9 @@ pub fn run() {
             commands::undo_grade,
             commands::db_guard_state,
             commands::data_dir_info,
+            commands::list_export_files,
+            commands::inspect_import,
+            commands::import_merge,
             commands::export_tiku_pack,
             commands::list_tiku_packs,
             commands::inspect_tiku_pack,
