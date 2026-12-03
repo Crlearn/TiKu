@@ -652,9 +652,10 @@ pub fn restore_backup(
             version: guard::user_version(&conn).unwrap_or(0),
             ..Default::default()
         };
-        if let Some(detail) = db::recheck(&conn) {
+        if let Some((detail, full)) = db::recheck(&conn) {
             st.read_only = true;
             st.integrity = Some(detail);
+            st.full_check = Some(full);
         }
     }
     Ok(out)

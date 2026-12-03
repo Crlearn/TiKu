@@ -49,6 +49,8 @@ impl Db {
             guard::lock_read_only(&conn);
             state.read_only = true;
             state.integrity = Some(detail);
+            // 已经进保护了，把深层问题（索引/外键）也跑一遍，明细留给保护页
+            state.full_check = Some(guard::full_check(&conn));
             state.version = guard::user_version(&conn).unwrap_or(0);
             return Ok(Db(Mutex::new(conn), Mutex::new(state)));
         }
@@ -130,13 +132,15 @@ pub fn reopen_raw(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// 恢复备份后再查一遍完整性；坏了立刻上只读锁。返回失败明细（`None` = 没问题）。
-pub fn recheck(conn: &Connection) -> Option<String> {
+/// 恢复备份后再查一遍完整性；坏了立刻上只读锁。
+/// 返回 `(quick_check 明细, 完整 integrity_check 输出)`，`None` = 没问题。
+pub fn recheck(conn: &Connection) -> Option<(String, String)> {
     match guard::quick_check(conn) {
         Ok(()) => None,
         Err(detail) => {
             guard::lock_read_only(conn);
-            Some(detail)
+            let full = guard::full_check(conn);
+            Some((detail, full))
         }
     }
 }

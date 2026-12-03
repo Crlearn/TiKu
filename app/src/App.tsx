@@ -943,6 +943,16 @@ export default function App() {
           <pre className="mb-3 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-black/[0.04] px-2.5 py-2 text-[11.5px] leading-relaxed text-ink-soft">
             {guard.integrity ?? guard.migrationError ?? "（没有更多明细）"}
           </pre>
+          {guard.fullCheck && (
+            <details className="mb-3">
+              <summary className="cursor-pointer select-none text-[11.5px] text-ink-soft/80">
+                完整完整性检查输出（integrity_check，含索引与外键层面）
+              </summary>
+              <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded bg-black/[0.04] px-2.5 py-2 text-[11.5px] leading-relaxed text-ink-soft">
+                {guard.fullCheck}
+              </pre>
+            </details>
+          )}
           {guard.rolledBack && (
             <p className="mb-3 text-[12px] leading-relaxed text-ink-soft">{guard.rolledBack}</p>
           )}

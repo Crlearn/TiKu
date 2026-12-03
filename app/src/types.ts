@@ -374,8 +374,10 @@ export interface DbGuard {
   readOnly: boolean;
   /** 当前 schema 版本 */
   version: number;
-  /** 完整性检查失败明细；只在 readOnly 时可能有值 */
+  /** quick_check 失败明细；只在 readOnly 时可能有值 */
   integrity: string | null;
+  /** 完整 integrity_check 输出（已截断），只在 readOnly 时才有 */
+  fullCheck: string | null;
   /** 迁移报错原文 */
   migrationError: string | null;
   /** 本次启动做过的回退说明 */

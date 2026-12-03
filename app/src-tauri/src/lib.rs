@@ -6,6 +6,7 @@ mod content;
 mod db;
 mod guard;
 mod media;
+mod paths;
 mod render;
 mod review;
 mod search;
@@ -16,17 +17,11 @@ mod wps_clipboard;
 use std::path::PathBuf;
 use tauri::Manager;
 
-/// 数据目录。
+/// 数据目录。解析规则全在 `paths` 模块：环境变量 > 移动端沙箱 > 桌面位置文件 > 旧路径 > 标准目录。
 ///
-/// 不用 Tauri 默认的 AppData：这是自用工具，代码和资料都在 D 盘，数据跟着走
-/// 备份时整个 TiKu 文件夹复制即可。优先级：
-///   1. 环境变量 TIKU_DATA_DIR（将来若分发，或需要临时切换数据目录时用）
-///   2. 固定路径 D:\Develop\TiKu\data
+/// 各模块统一从这里取，不要再自己拼 `D:\...`——那是安卓端会直接崩掉的做法。
 pub(crate) fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("TIKU_DATA_DIR") {
-        return PathBuf::from(dir);
-    }
-    PathBuf::from(r"D:\Develop\TiKu\data")
+    paths::current()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -43,7 +38,9 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let path = data_dir().join("tiku.db");
+            // 先把数据目录钉死，再开库：之后所有命令、媒体、云同步都读同一份结果
+            let dir = paths::init(app)?;
+            let path = dir.join("tiku.db");
             let database = db::Db::open(&path)?;
             app.manage(database);
             Ok(())

@@ -80,8 +80,9 @@
 17. `PRAGMA query_only=ON` 是只读保护最省事的实现（读/搜/导出全照常，写被 SQLite 拒绝），但它同样挡住 `VACUUM INTO`——只读模式下恢复备份必须先 `query_only=OFF`，否则「唯一的出路」自己被锁死。
 18. 回退到快照后不能走 `db::reopen`（那里面带 `migrate`），否则刚回退又立刻重跑失败的那一步；要单独的 `reopen_raw`：只换连接、不迁移。
 19. `tauri-plugin-single-instance` 必须第一个注册；晚了别的插件可能已在同一个库上开了连接。第二实例的回调里 `unminimize → show → set_focus` 三步都要做，只 `set_focus` 对最小化窗口无效。
-20. 恢复备份的「恢复前快照」用的是 `VACUUM INTO`，而**需要恢复的场景基本都是库已经坏了**——VACUUM 必然失败，于是唯一的出路被自己堵死（实测报「恢复前备份当前库失败，已中止：database disk image is malformed」）。VACUUM 失败要退化成原样 `fs::copy` 留证，不能中止。
+20. `VACUUM INTO` 本质是**重建**：要逐页读出原库的页结构再写出一个新文件，库一旦 malformed 就直接报错（SQLITE_CORRUPT），而**需要恢复的场景基本都是库已经坏了**——于是「恢复前快照」把唯一的出路堵死（实测报「恢复前备份当前库失败，已中止：database disk image is malformed」）。两条结论：① 损坏库的留证只能用**物理文件拷贝**（`fs::copy`），这是最可靠的手段；② `VACUUM INTO` 只适用于**健康库**的紧凑一致备份（`backup_now` 那条路径）。另外它在 `query_only=ON` 下也会被拦（VACUUM 要写），所以只读保护模式下恢复备份必须先解锁。
 21. 坏库的 `user_version` 读出来是 0（`PRAGMA user_version` 在损坏页上取不到），别把它当「新库」去建表——所以完整性检查必须排在迁移之前。
+22. `quick_check` 只看 B-tree 结构与页面能否读出，**不比对索引与表、不查外键一致性**；外键悬空、索引与表不一致这类逻辑损坏它照样报 ok。所以只读保护页会再用 `PRAGMA integrity_check(200)` 跑一遍完整检查给明细；日常启动别用 integrity_check，大库上要几秒到几十秒。
 
 ## 八. 云同步（WebDAV / 百度网盘）
 

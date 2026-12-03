@@ -30,8 +30,12 @@ pub struct GuardState {
     pub read_only: bool,
     /// 当前 `user_version`
     pub version: i64,
-    /// 完整性检查失败明细（只有失败才有值）
+    /// 完整性检查失败明细（quick_check，只有失败才有值）
     pub integrity: Option<String>,
+    /// 完整 `integrity_check` 输出：只在已进只读保护时才有值。
+    /// quick_check 只看 B-tree 结构与页面，外键不一致这类逻辑问题它不管，
+    /// 已经坏到要保护了，多花几秒把深层问题也翻出来。
+    pub full_check: Option<String>,
     /// 迁移报错原文
     pub migration_error: Option<String>,
     /// 本次启动做过的回退说明（上次迁移没走完 / 本次迁移失败回退）
@@ -98,6 +102,41 @@ pub fn lock_read_only(conn: &Connection) {
 /// 解除只读保护。恢复备份前要用：恢复本身就是一次写。
 pub fn unlock_read_only(conn: &Connection) {
     let _ = conn.pragma_update(None, "query_only", "OFF");
+}
+
+/// `PRAGMA integrity_check`：逐行比对表与索引、校验外键，比 `quick_check` 慢一个量级。
+/// 只在「已经进只读保护」时才跑——库里本来就有问题，多等几秒换一份能查的明细值得。
+///
+/// 输出可能上千行，截断到前 30 行 / 4 KB：保护页要能读，不要变成日志倾倒。
+pub fn full_check(conn: &Connection) -> String {
+    let limit = 4_000usize;
+    let mut lines: Vec<String> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("PRAGMA integrity_check(200)") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for row in rows {
+                match row {
+                    Ok(s) => lines.push(s),
+                    Err(e) => {
+                        lines.push(format!("检查中断：{e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        return "完整性检查没有返回结果（库可能已无法读出）".to_string();
+    }
+    let total = lines.len();
+    let mut out = lines.into_iter().take(30).collect::<Vec<_>>().join("\n");
+    if total > 30 {
+        out.push_str(&format!("\n…（共 {total} 行，已截断）"));
+    }
+    if out.len() > limit {
+        out.truncate(limit);
+        out.push_str("…（已截断）");
+    }
+    out
 }
 
 pub fn user_version(conn: &Connection) -> rusqlite::Result<i64> {
