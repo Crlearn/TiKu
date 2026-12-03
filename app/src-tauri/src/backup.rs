@@ -574,7 +574,7 @@ fn cell_text(c: &db::CardSummary, name: &str, opt: &ExportOptions) -> String {
     }
     let v = c.fields.get(name).cloned().unwrap_or(Value::Null);
     let mut s = if opt.rich_text {
-        crate::content::to_marker(&v, -1, true)
+        crate::content::to_marker_source(&v)
     } else {
         crate::content::to_plain(&v)
     };
@@ -988,7 +988,7 @@ pub fn export_json_with(
                     // 富文本 + 带解析时原样保留 doc JSON，那份才可用于回灌；
                     // 只要关了其中一项就得拍平成给人类读的文本。
                     let mut s = if opt.rich_text {
-                        crate::content::to_marker(v, -1, true)
+                        crate::content::to_marker_source(v)
                     } else {
                         crate::content::to_plain(v)
                     };
@@ -1786,7 +1786,12 @@ mod tests {
         let full = dir.join("full.csv");
         export_csv(&conn, &full, &ExportOptions::default()).unwrap();
         let full_text = fs::read_to_string(&full).unwrap();
-        assert!(full_text.contains("{{blank:2|提示文本}}"), "完整导出正文：{full_text}");
+        // 导出要源形态：`{{blank:2|提示文本}}` 是复习界面的遮罩写法，答案不在里面，
+        // 拿它导出等于把填空内容写成了一片占位符
+        assert!(
+            full_text.contains("{{c1::答案::提示文本}}"),
+            "完整导出正文：{full_text}"
+        );
         assert!(full_text.contains("\\$x+y\\$"));
         assert!(full_text.contains("这段是解析"));
         assert!(full_text.contains("解析,备注") || full_text.contains("解析"));
@@ -1801,7 +1806,10 @@ mod tests {
         )
         .unwrap();
         let lean_text = fs::read_to_string(&lean).unwrap();
-        assert!(lean_text.contains("{{blank:2}}"), "提示没剥掉：{lean_text}");
+        assert!(
+            lean_text.contains("{{c1::答案}}"),
+            "提示没剥掉（应只留下答案）：{lean_text}"
+        );
         assert!(lean_text.contains("〔公式〕"), "公式源码没剥掉：{lean_text}");
         assert!(!lean_text.contains("提示文本"));
         assert!(!lean_text.contains("\\$x+y\\$"));

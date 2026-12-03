@@ -567,67 +567,28 @@ pub fn quota(conn: &Connection, deck_id: Option<&str>) -> rusqlite::Result<Quota
     })
 }
 
-/// 模板渲染：`{{Field}}` / `{{cloze:Field}}`。
+/// 开发期把模板诊断打到 stderr：同一条提醒只打一次，免得每刷一次队列刷一屏。
 ///
-/// `gid` 是当前复习单元的填空组，`reveal` 决定这一组是显示还是遮挡：
-/// 正面 `reveal = false`（连当前组一起遮），背面 `reveal = true`（只露当前组）。
-/// 非 cloze 占位符永远渲染全文。
-pub fn render_template(tpl: &str, fields: &serde_json::Value, gid: i64, reveal: bool) -> String {
-    render_template_ex(tpl, fields, gid, reveal, false)
-}
-
-/// 复习背面专用：被揭开的填空保留 `{{cN::…}}` 包壳，前端据此把它们标成朱砂色。
-pub fn render_template_marked(
-    tpl: &str,
-    fields: &serde_json::Value,
-    gid: i64,
-    reveal: bool,
-) -> String {
-    render_template_ex(tpl, fields, gid, reveal, true)
-}
-
-fn render_template_ex(
-    tpl: &str,
-    fields: &serde_json::Value,
-    gid: i64,
-    reveal: bool,
-    mark: bool,
-) -> String {
-    let mut out = String::new();
-    let mut rest = tpl;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        match after.find("}}") {
-            Some(end) => {
-                let name = after[..end].trim();
-                let cloze = name.strip_prefix("cloze:");
-                let key = cloze.unwrap_or(name);
-                if key == "FrontSide" {
-                    // 模板里没有用到；真用到时由调用方二次渲染
-                    out.push_str("{{FrontSide}}");
-                } else if let Some(v) = fields.get(key) {
-                    let (g, r) = if cloze.is_some() {
-                        (gid, reveal)
-                    } else {
-                        (-1, true)
-                    };
-                    if mark && cloze.is_some() {
-                        out.push_str(&crate::content::to_marker_marked(v, g, r));
-                    } else {
-                        out.push_str(&crate::content::to_marker(v, g, r));
-                    }
-                }
-                rest = &after[end + 2..];
-            }
-            None => {
-                out.push_str("{{");
-                rest = after;
+/// 模板来自内置题型与 `.apkg`，用户没有模板编辑界面，所以这些提醒主要服务于
+/// 开发排查；发布版不编译这段，靠导入报告的 `notes` 承担。
+#[cfg(debug_assertions)]
+fn trace_sides(warnings: &[String]) {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    thread_local! {
+        static SEEN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    }
+    if warnings.is_empty() {
+        return;
+    }
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        for w in warnings {
+            if seen.insert(w.clone()) {
+                eprintln!("[template] {w}");
             }
         }
-    }
-    out.push_str(rest);
-    out
+    });
 }
 
 pub(crate) const QUEUE_COLUMNS: &str = "c.id, c.deck_id, r.cloze_gid, n.name, n.type, c.fields, c.tags,
@@ -642,16 +603,6 @@ pub(crate) fn map_queue_row(r: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
     let config: serde_json::Value =
         serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
-    let tpl0 = templates.get(0);
-    let front_tpl = tpl0
-        .and_then(|t| t.get("front"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let back_tpl = tpl0
-        .and_then(|t| t.get("back"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
     let state: String = r.get(7)?;
     let interval: f64 = r.get(8)?;
     let ease: f64 = r.get(9)?;
@@ -665,31 +616,23 @@ pub(crate) fn map_queue_row(r: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
         state: state.clone(),
     };
 
+    // 正反面一律走 template 模块：空模板兜底、FrontSide、条件块、缺字段容错
+    // 都在那儿，队列与巩固屏共用一个入口。ord 先固定 0，
+    // P1-8 把「这张卡属于第几个模板」落到数据里之后再改成从行里读。
+    let sides = crate::template::render_card_sides(&fields, &templates, 0, cloze_gid);
+    #[cfg(debug_assertions)]
+    trace_sides(&sides.warnings);
+    // 填空单元必须跟模板实际 `{{cloze:…}}` 的字段一致，否则「点一处揭一处」
+    // 的序号会和正文里的 `{{blank:…}}` 错位
+    let blank_units = match sides.cloze_field.as_deref().and_then(|k| fields.get(k)) {
+        Some(v) => crate::content::blank_units(v, cloze_gid),
+        None => crate::content::blank_units_for_fields(&fields, cloze_gid),
+    };
+
     Ok(QueueItem {
-        front: if front_tpl.is_empty() {
-            // 模板没写占位符时按常用字段名兜底；英文是 migration v6 之前的旧键，留着兼容
-            let fallback = fields
-                .get("问题")
-                .or_else(|| fields.get("正面"))
-                .or_else(|| fields.get("题干"))
-                .or_else(|| fields.get("内容"))
-                .or_else(|| fields.get("Question"))
-                .or_else(|| fields.get("Front"))
-                .or_else(|| fields.get("Stem"))
-                .or_else(|| fields.get("Text"));
-            match fallback {
-                Some(v) => crate::content::to_marker(v, cloze_gid, cloze_gid > 0),
-                None => String::new(),
-            }
-        } else {
-            render_template(front_tpl, &fields, cloze_gid, false)
-        },
-        back: if back_tpl.is_empty() {
-            String::new()
-        } else {
-            render_template_marked(back_tpl, &fields, cloze_gid, true)
-        },
-        blank_units: crate::content::blank_units_for_fields(&fields, cloze_gid),
+        front: sides.front,
+        back: sides.back,
+        blank_units,
         card_id: r.get(0)?,
         deck_id: r.get(1)?,
         cloze_gid: cloze_gid,
@@ -1197,42 +1140,6 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn template_renders_fields() {
-        let f = serde_json::json!({ "问题": "增长率的公式？", "答案": "现期/基期-1" });
-        assert_eq!(render_template("{{问题}}", &f, -1, true), "增长率的公式？");
-        assert_eq!(
-            render_template("{{cloze:答案}}", &f, -1, true),
-            "现期/基期-1",
-            "旧字符串里没有 cloze 节点，原样输出"
-        );
-        assert_eq!(render_template("{{Missing}}", &f, -1, true), "");
-        assert_eq!(render_template("无占位符", &f, -1, true), "无占位符");
-    }
-
-    #[test]
-    fn cloze_front_masks_back_reveals() {
-        let doc = serde_json::json!({
-            "type": "doc",
-            "content": [{
-                "type": "paragraph",
-                "content": [
-                    { "type": "text", "text": "比重差 " },
-                    { "type": "cloze", "attrs": { "gid": 1 }, "content": [{ "type": "text", "text": "小于" }] },
-                    { "type": "text", "text": " 增长率差" }
-                ]
-            }]
-        });
-        let f = serde_json::json!({ "内容": doc });
-        assert_eq!(
-            render_template("{{cloze:内容}}", &f, 1, false),
-            "比重差 {{blank:2}} 增长率差"
-        );
-        assert_eq!(
-            render_template("{{cloze:内容}}", &f, 1, true),
-            "比重差 小于 增长率差"
-        );
-    }
 
     #[test]
     fn limit_inherits_from_parent_then_global() {

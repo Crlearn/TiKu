@@ -104,6 +104,13 @@
 37. Anki 字段 HTML 只能**降维**，不能「保留 HTML」：schema 里没有软换行、列表、表格、上下标、颜色、链接，`<br>`/`<div>` 只能变段落、表格单元格各成一段、`<pre>` 变 code_block，其余拍平并在报告里说明。指望保留原排版会得到一堆 schema 外的节点，编辑器打开就报错。
 38. Anki 的 `media` 清单和字段里的引用是两套名字：`src` 可能带 `./`、`%20`、`file://`、查询串。比对前先取 basename 再 percent-decode，否则满屏「缺图」。
 
+39. **`to_marker` 的 `gid = -1` 是全遮，不是全露**。cloze 分支的条件是 `reveal && node_gid == gid`，-1 跟任何组都不相等，所以拿它导出的填空全成了 `{{blank:N}}`——答案根本不在结果里。CSV / JSON 的「拍平」口径一直这么写，等于**导出丢答案**（回灌也导不回来）。导出要的是源形态，用 `content::to_marker_source`（内部走 `ALL_GID` 哨兵）；`to_marker(-1, true)` 只适合「我不关心填空内容，只要个占位」的场合。
+40. **`{{FrontSide}}` 在复习背面要展开成空**。本程序的复习界面把正面显示在背面之上（同一张卡上下两段），按 Anki 语义再展开一次 FrontSide，用户会看到题干重复两遍。`render_card_sides` 传空串，只有真的要「Anki 原样」时才由调用方传 `Ctx::back(fields, gid, &front)`。
+41. **条件块判空要用渲染后的文本，不能用纯文本**。`to_plain` 对「只放了一张图」的字段返回空串，`{{#图}}…{{/图}}` 就会被误判成字段为空而不显示。`template::condition` 用 `to_marker` 的输出判空（图片有 marker，非空）。
+42. **模板解析必须容错**。模板是可编辑数据，`{{#X}}` 少个 `{{/X}}` 就让整张卡空白是最糟的处理。现在未闭合块自动闭合到末尾、多余结束标记忽略、只有 `{{` 没有 `}}` 原样保留，问题记进 `Template::issues()`。写模板语法相关代码前先看 `template::tests::unclosed_and_stray_blocks_do_not_panic`。
+43. **`{{字段}}` 引用含填空的字段，答案永远不露**。没有 `cloze:` 前缀时 gid 传 -1，正反面都是遮罩；这不是「正面露答案」，而是「背面也看不到答案」。要遮揭必须写 `{{cloze:字段}}`，`Sides.warnings` 会提示。
+44. **填空单元要跟模板引用的字段走**。`blank_units_for_fields` 是按「内容 / Text / 正面…」猜第一个含填空的字段，模板若写 `{{cloze:答案}}` 就会和正文的 `{{blank:…}}` 顺序错位，「点一处揭一处」点开的是另一处。`render_card_sides` 现在回报 `cloze_field`，`map_queue_row` 优先按它算，猜的那套只作兜底。
+
 
 ## 八. 云同步（WebDAV / 百度网盘）
 

@@ -101,6 +101,12 @@ fn masked_len(node: &Value) -> usize {
     n.max(1)
 }
 
+/// `gid` 取这个值表示「所有填空组都算当前组」。
+///
+/// 只给导出用：导出要的是源形态 `{{c1::答案}}`，不是复习界面里的遮罩
+/// `{{blank:3}}`——后者会让导出文件丢掉答案。
+pub const ALL_GID: i64 = i64::MIN;
+
 /// 字段值 → 标记字符串。
 ///
 /// `gid` 是当前复习单元所属的填空组；`reveal` 为真时只显示这一组，
@@ -136,6 +142,15 @@ pub fn to_marker_marked(v: &Value, gid: i64, reveal: bool) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// 字段值 → 源形态标记：所有填空组都输出 `{{cN::答案::提示}}`。
+///
+/// 导出（CSV / JSON 的富文本口径）用它。`to_marker` 会把非当前组的填空遮成
+/// `{{blank:N}}`，那是给复习界面看的；拿它导出等于把答案写成了一片占位符，
+/// 导出的文件既不能回灌也读不懂。
+pub fn to_marker_source(v: &Value) -> String {
+    to_marker_marked(v, ALL_GID, true)
 }
 
 /// 正面里的一处填空。§见 `blank_units`
@@ -289,7 +304,7 @@ fn inline_marker(parent: &Value, gid: i64, reveal: bool, mark: bool) -> String {
             }
             "cloze" => {
                 let node_gid = attr_gid(node);
-                if reveal && node_gid == gid {
+                if reveal && (gid == ALL_GID || node_gid == gid) {
                     let inner = inline_marker(node, gid, reveal, mark);
                     // 正文里出现 `::` 时会破坏 marker 的「文字::提示」切分，这种只给纯文本
                     if mark && !inner.contains("::") {

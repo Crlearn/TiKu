@@ -15,6 +15,7 @@ mod render;
 mod review;
 mod search;
 mod srs;
+mod template;
 mod webdav;
 mod wps_clipboard;
 
