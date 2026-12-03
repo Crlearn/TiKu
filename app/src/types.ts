@@ -387,3 +387,73 @@ export interface DbGuard {
   /** 迁移前快照文件名（在数据目录 migrate-backup/ 下） */
   snapshot: string | null;
 }
+
+/** 数据目录的来源。回退（legacy/standard）时界面必须显示 warning */
+export interface DirInfo {
+  path: string;
+  source: "env" | "mobile" | "pin" | "legacy" | "standard";
+  /** 中文说明，直接显示，不用前端再翻译一遍 */
+  sourceLabel: string;
+  /** 非空表示「没按位置文件走」，要提示用户确认数据源 */
+  warning: string | null;
+  pinFile: string | null;
+}
+
+export interface PackCounts {
+  decks: number;
+  cards: number;
+  reviews: number;
+  media: number;
+}
+
+/** `.tiku` 包里的 manifest.json */
+export interface TikuManifest {
+  format: string;
+  formatVersion: number;
+  /** 打包时库的 schema 版本，比当前程序新就拒绝导入 */
+  schemaVersion: number;
+  appVersion: string;
+  createdAt: number;
+  createdAtText: string;
+  counts: PackCounts;
+  mediaBytes: number;
+}
+
+/** 导入前的检查结果 */
+export interface TikuPackInfo {
+  path: string;
+  bytes: number;
+  manifest: TikuManifest;
+  /** 本程序当前支持的 schema 版本，用来判断导入时会不会迁移 */
+  currentSchema: number;
+  entries: number;
+  /** 名字层面的完整性问题（哈希校验发生在导入时） */
+  problems: string[];
+}
+
+/** 目录里已有的 `.tiku` 包 */
+export interface TikuPackEntry {
+  name: string;
+  path: string;
+  bytes: number;
+  modifiedAt: number;
+}
+
+export interface TikuPackResult {
+  path: string;
+  bytes: number;
+  counts: PackCounts;
+  mediaBytes: number;
+  /** 卡片引用了但磁盘上找不到的图片（打包时没带上） */
+  missingMedia: string[];
+}
+
+export interface TikuImportResult {
+  counts: PackCounts;
+  mediaFiles: number;
+  /** 卡片引用了但包里没有的图片，导入后会缺图 */
+  missingMedia: string[];
+  safetyBackup: string;
+  dbBytes: number;
+  fromSchema: number;
+}

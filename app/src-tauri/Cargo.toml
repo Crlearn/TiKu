@@ -41,6 +41,8 @@ ureq = "2"
 zip = "2"
 # 百度网盘分片上传：每 4 MB 一个分片，block_list 里要放各分片的 MD5
 md-5 = "0.10"
+# .tiku 题库包的逐文件校验（sha256）。registry 里已有 0.11.2，别再引 0.10 多下一份
+sha2 = "0.11"
 
 # WPS 公式的 OMML 藏在 Windows 私有剪贴板格式里，JS 的 ClipboardEvent 看不到；
 # 粘贴时由 Rust 直接读剪贴板（DataExchange + 全局内存）。

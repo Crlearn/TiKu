@@ -7,6 +7,7 @@ import type {
   ConsolidateSettings,
   DbGuard,
   DeckNode,
+  DirInfo,
   DeckStats,
   NotetypeInfo,
   QueueMode,
@@ -69,6 +70,13 @@ export default function App() {
   const [backupCfg, setBackupCfg] = useState<BackupSettings>(() => loadSettings());
   /** 启动护栏状态：只读保护 / 迁移回退，来自后端 `db_guard_state` */
   const [guard, setGuard] = useState<DbGuard | null>(null);
+
+  /**
+   * 数据目录来源。位置文件丢了、回退到旧路径时必须显示出来——
+   * 那种情况下界面看起来完全正常，用户会以为「数据没了」。
+   */
+  const [dirInfo, setDirInfo] = useState<DirInfo | null>(null);
+  const [dirNoticeClosed, setDirNoticeClosed] = useState(false);
   /** 自动备份要读最新配置，但只该在启动时跑一次，所以走 ref 不进依赖数组 */
   const backupRef = useRef(backupCfg);
   useEffect(() => {
@@ -317,6 +325,8 @@ export default function App() {
       // 护栏状态先拉：库坏了的话下面那些数据请求全会 reject，
       // 得先知道「是库坏了」而不是「程序坏了」，才好走只读保护页
       try {
+        // 数据目录来源与库状态无关：只读保护下也要能告诉用户「数据是从哪个目录读的」
+        void api.dataDirInfo().then(setDirInfo).catch(() => {});
         const g = await api.guardState();
         setGuard(g);
         if (g.rolledBack) setHint(g.rolledBack);
@@ -1085,6 +1095,27 @@ export default function App() {
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {dirInfo?.warning && !dirNoticeClosed && (
+          <div
+            data-dir-warning
+            className="flex items-start gap-3 border-b border-[#e2d3b3] bg-[#fdf8ec] px-4 py-2 min-[900px]:px-6"
+          >
+            <div className="min-w-0 flex-1 text-[12px] leading-relaxed text-[#8a6a1f]">
+              <p>{dirInfo.warning}</p>
+              <p className="mt-0.5 break-all opacity-75">
+                当前数据目录：{dirInfo.path}
+                {dirInfo.sourceLabel ? `（来源：${dirInfo.sourceLabel}）` : ""}
+              </p>
+            </div>
+            <button
+              onClick={() => setDirNoticeClosed(true)}
+              aria-label="关闭提示"
+              className="shrink-0 rounded p-1 text-[#8a6a1f]/70 transition hover:bg-black/[0.04]"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
         {guard?.readOnly && (
           <div
             data-guard-readonly

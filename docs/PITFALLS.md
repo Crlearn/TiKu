@@ -84,6 +84,12 @@
 21. 坏库的 `user_version` 读出来是 0（`PRAGMA user_version` 在损坏页上取不到），别把它当「新库」去建表——所以完整性检查必须排在迁移之前。
 22. `quick_check` 只看 B-tree 结构与页面能否读出，**不比对索引与表、不查外键一致性**；外键悬空、索引与表不一致这类逻辑损坏它照样报 ok。所以只读保护页会再用 `PRAGMA integrity_check(200)` 跑一遍完整检查给明细；日常启动别用 integrity_check，大库上要几秒到几十秒。
 
+23. 「位置文件丢了就静默回退」是**数据安全的反面教材**：用户换硬盘 / 挪目录时手动删掉 `data-location.txt`，程序会安静地用回旧路径（可能是空目录或旧库），界面上跟「数据还在」长得一模一样。现在回退到旧路径、或位置文件内容为空读不出路径时，既 `eprintln!` 一条，也通过 `data_dir_info` 让界面挂常驻提示条，写明「未找到位置文件，已回退到 XXX」。
+24. `io::copy(&mut file, &mut hasher)` 编译不过：`sha2::Sha256` 不是 `std::io::Write`（它是 `Update`，方法名 `update` 不是 `write`）。要么手动 64 KB 分块 `read` + `hasher.update`，要么用 `digest::io::WriteDigest`。
+25. `.tiku` 的校验有**两层**，别以为有 sha256 就够了：zip 条目自带 CRC32，先于我们的哈希触发，报错原文是 `Invalid checksum`——用户看不懂。解压循环里要把读失败翻译成「包可能损坏、不完整或被改过」。反过来说，用 zip 重新打包（CRC 重算）但忘了改 `checksums.txt`，才是 sha256 那层要拦的场景。
+26. 打包前的 `VACUUM INTO` 和备份同理：库进了只读保护或已损坏时必然失败，这不是 bug，是「该先恢复备份」的信号——提示语里要这么说，别让用户以为导出功能坏了。
+
+
 ## 八. 云同步（WebDAV / 百度网盘）
 
 1. 百度硬约束：只读写 `/apps/<应用>/` 目录；分片 4 MB（precreate 要每片 MD5）；dlink 下载 >20MB 必须带 `User-Agent: pan.baidu.com`；错误看 body 的 `errno`（-9/31066 不存在当成功）。

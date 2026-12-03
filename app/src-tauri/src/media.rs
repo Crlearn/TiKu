@@ -124,6 +124,27 @@ fn collect_asset_ids(v: &serde_json::Value, out: &mut HashSet<String>) {
     }
 }
 
+/// 未软删卡片引用到的图片 id 集合。
+///
+/// 打包（`.tiku`）与垃圾回收共用同一套判定：回收站里的卡被清掉后图片就无人使用，
+/// 所以这里也只扫 `deleted = 0`。
+pub fn referenced_ids(conn: &Connection) -> Result<HashSet<String>, String> {
+    let mut referenced = HashSet::new();
+    let mut stmt = conn
+        .prepare("SELECT fields FROM card WHERE deleted = 0")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let raw = row.map_err(|e| e.to_string())?;
+        let fields: serde_json::Value =
+            serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+        collect_asset_ids(&fields, &mut referenced);
+    }
+    Ok(referenced)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GcResult {
     /// 没被任何在用卡片引用的图片数
@@ -142,21 +163,7 @@ pub struct GcResult {
 /// 引用只看未软删的卡片——回收站里的卡被清掉后图片就视为无人使用。
 /// `apply = false` 只出预览，不动文件。
 pub fn collect_garbage(conn: &Connection, dir: &Path, apply: bool) -> Result<GcResult, String> {
-    let mut referenced = HashSet::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT fields FROM card WHERE deleted = 0")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let raw = row.map_err(|e| e.to_string())?;
-            let fields: serde_json::Value =
-                serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
-            collect_asset_ids(&fields, &mut referenced);
-        }
-    }
+    let referenced = referenced_ids(conn)?;
 
     let mut orphans: Vec<(PathBuf, u64)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {

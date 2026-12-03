@@ -11,6 +11,7 @@ import {
   KeyRound,
   Loader2,
   LogOut,
+  Package,
   RefreshCw,
   Trash2,
   Upload,
@@ -35,6 +36,8 @@ import type {
   NotetypeInfo,
   SyncDir,
   TagStat,
+  TikuPackEntry,
+  TikuPackInfo,
 } from "../types";
 
 interface Props {
@@ -83,6 +86,13 @@ export function BackupModal({
   const [notice, setNotice] = useState<Notice>(null);
   /** 点了「恢复」正在等二次确认的那一份备份 */
   const [confirmPath, setConfirmPath] = useState<string | null>(null);
+
+  /** `.tiku` 题库包：目录里已有的包、正在做的事、检查结果 */
+  const [packs, setPacks] = useState<TikuPackEntry[]>([]);
+  const [packBusy, setPackBusy] = useState<"" | "export" | "inspect" | "import">("");
+  const [packNotice, setPackNotice] = useState<Notice>(null);
+  /** 已经检查过、等用户确认的包 */
+  const [packInfo, setPackInfo] = useState<TikuPackInfo | null>(null);
   const [scope, setScope] = useState<"all" | "deck" | "picked">("all");
   /** 导出五开关里除范围之外的四个 */
   const [expTypes, setExpTypes] = useState<string[]>([]);
@@ -135,6 +145,16 @@ export function BackupModal({
     [],
   );
 
+  const refreshPacks = useCallback(async (target: string) => {
+    if (!target) return;
+    try {
+      setPacks(await api.listTikuPacks(target));
+    } catch {
+      // 还没导出过 → 空列表
+      setPacks([]);
+    }
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     let alive = true;
@@ -145,6 +165,7 @@ export function BackupModal({
         setResolved(fallback);
         const target = settings.dir.trim() || fallback;
         setBackups(await api.listBackups(target));
+        setPacks(await api.listTikuPacks(target));
         setSyncDirs(await api.detectSyncDirs());
       } catch (e) {
         setNotice({ kind: "err", text: e instanceof Error ? e.message : String(e) });
@@ -514,6 +535,88 @@ export function BackupModal({
   );
 
   /**
+   * `.tiku` 题库包：单文件、带逐文件 sha256。
+   *
+   * 导出与导入都在后端做完，前端只负责「先看一眼再确认」——
+   * 整库替换是不可逆的（虽然后端会先留一份恢复前备份），不能让用户点一下就换掉。
+   */
+  const runPackExport = useCallback(async () => {
+    if (!dir || packBusy) return;
+    setPackBusy("export");
+    setPackNotice(null);
+    setPackInfo(null);
+    try {
+      const r = await api.exportTikuPack(dir);
+      const missing =
+        r.missingMedia.length > 0
+          ? `；另有 ${r.missingMedia.length} 张图在磁盘上找不到，没带上`
+          : "";
+      setPackNotice({
+        kind: "ok",
+        text: `已导出 ${r.counts.cards} 张卡、${r.counts.media} 张图（${formatBytes(r.bytes)}）${missing}`,
+      });
+      await refreshPacks(dir);
+    } catch (e) {
+      setPackNotice({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setPackBusy("");
+    }
+  }, [dir, packBusy, refreshPacks]);
+
+  const runPackInspect = useCallback(async (path: string) => {
+    setPackBusy("inspect");
+    setPackNotice(null);
+    setPackInfo(null);
+    try {
+      const info = await api.inspectTikuPack(path);
+      if (info.problems.length > 0) {
+        setPackNotice({
+          kind: "err",
+          text: `包不完整，不能导入：${info.problems.slice(0, 3).join("；")}`,
+        });
+        return;
+      }
+      setPackInfo(info);
+    } catch (e) {
+      setPackNotice({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setPackBusy("");
+    }
+  }, []);
+
+  const runPackImport = useCallback(async () => {
+    if (!packInfo || packBusy) return;
+    setPackBusy("import");
+    setPackNotice(null);
+    try {
+      const r = await api.importTikuPack(packInfo.path);
+      const missing =
+        r.missingMedia.length > 0
+          ? `；${r.missingMedia.length} 张图包里没有，对应卡片会缺图`
+          : "";
+      setPackNotice({
+        kind: "ok",
+        text: `已整库替换为 ${r.counts.cards} 张卡、${r.counts.decks} 个卡组${missing}。替换前那份库在 ${r.safetyBackup}`,
+      });
+      setPackInfo(null);
+      // 库换了：列表、卡组、标签、复习进度全都得重拉
+      onRestored?.();
+      await refresh(dir);
+      await refreshPacks(dir);
+    } catch (e) {
+      // 失败就把确认框收掉：留着会让人以为还能再点一次，
+      // 得重新「检查并导入」走一遍才知道包是不是真坏了
+      setPackInfo(null);
+      setPackNotice({
+        kind: "err",
+        text: `导入失败，现有数据未改动：${e instanceof Error ? e.message : String(e)}`,
+      });
+    } finally {
+      setPackBusy("");
+    }
+  }, [packInfo, packBusy, onRestored, refresh, refreshPacks, dir]);
+
+  /**
    * 恢复：拿一份备份覆盖当前库。
    *
    * 后端会先给当前库做一份 `恢复前-…` 快照再覆盖，所以这里只需要二次确认，
@@ -734,6 +837,130 @@ export function BackupModal({
               </ul>
             </section>
           )}
+
+          {/* 题库包（.tiku）：单文件、带校验，换机器 / 手机端导入用 */}
+          <section className="mt-4 border-t border-line pt-3.5" data-pack-section>
+            <div className="flex flex-wrap items-baseline gap-x-2">
+              <p className="text-[11.5px] tracking-wide text-ink-faint">题库包（.tiku）</p>
+              <span className="text-[11px] text-ink-faint">
+                整库打包 + 逐文件校验，换机器或导入手机用；导入是整库替换
+              </span>
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => void runPackExport()}
+                data-pack-export
+                disabled={!dir || packBusy !== ""}
+                className="flex items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[12px] text-paper transition hover:bg-accent disabled:opacity-40"
+              >
+                {packBusy === "export" ? (
+                  <Loader2 size={13} className="animate-spin" strokeWidth={1.9} />
+                ) : (
+                  <Package size={13} strokeWidth={1.8} />
+                )}
+                导出 .tiku
+              </button>
+              <button
+                onClick={() => void refreshPacks(dir)}
+                disabled={!dir}
+                className="flex items-center gap-1 rounded-md border border-line px-2.5 py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.03] disabled:opacity-40"
+              >
+                <RefreshCw size={12} strokeWidth={1.8} />
+                刷新
+              </button>
+              <span className="text-[11px] text-ink-faint">
+                产物在 <code className="text-ink-soft">导出/</code> 下
+              </span>
+            </div>
+
+            {packNotice && (
+              <p
+                data-pack-notice
+                className={`mt-2 break-all text-[11.5px] leading-relaxed ${
+                  packNotice.kind === "ok" ? "text-ink-soft" : "text-accent"
+                }`}
+              >
+                {packNotice.text}
+              </p>
+            )}
+
+            {packInfo && (
+              <div
+                data-pack-confirm
+                className="mt-2 rounded-md border border-[#e2d3b3] bg-[#fdf8ec] px-2.5 py-2 text-[11.5px] leading-relaxed text-[#8a6a1f]"
+              >
+                <p>
+                  用 <span className="tabular-nums">{packInfo.path.split(/[\\/]/).pop()}</span>{" "}
+                  整库替换当前数据：
+                  {packInfo.manifest.counts.cards} 张卡 / {packInfo.manifest.counts.decks} 个卡组 /{" "}
+                  {packInfo.manifest.counts.media} 张图，库结构 v{packInfo.manifest.schemaVersion}
+                  {packInfo.manifest.schemaVersion < packInfo.currentSchema ? "（导入时会自动升级）" : ""}，
+                  生成于 {packInfo.manifest.createdAtText}。
+                </p>
+                <p className="mt-0.5 opacity-75">
+                  现有库会先自动另存到 backups/恢复前-…，导错了还能换回来。
+                </p>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <button
+                    data-pack-import-confirm
+                    onClick={() => void runPackImport()}
+                    disabled={packBusy !== ""}
+                    className="rounded bg-[#8a6a1f] px-2.5 py-1 text-[11.5px] text-white transition hover:brightness-95 disabled:opacity-40"
+                  >
+                    {packBusy === "import" ? "导入中…" : "确认整库替换"}
+                  </button>
+                  <button
+                    onClick={() => setPackInfo(null)}
+                    disabled={packBusy !== ""}
+                    className="text-[11.5px] text-[#8a6a1f]/80 transition hover:underline disabled:opacity-40"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {packs.length > 0 && (
+              <ul
+                data-pack-list
+                className="mt-2 max-h-36 overflow-y-auto rounded-md border border-line"
+              >
+                {packs.map((p, i) => (
+                  <li
+                    key={p.path}
+                    data-pack-entry
+                    className={`flex items-center gap-2 px-2.5 py-1.5 text-[12px] ${
+                      i > 0 ? "border-t border-line/70" : ""
+                    }`}
+                  >
+                    <span className="min-w-0 truncate tabular-nums text-ink" title={p.path}>
+                      {p.name}
+                    </span>
+                    <span className="shrink-0 text-[11px] text-ink-faint">
+                      {formatBytes(p.bytes)}
+                    </span>
+                    <span className="ml-auto flex shrink-0 items-center gap-2">
+                      <button
+                        data-pack-inspect={p.name}
+                        onClick={() => void runPackInspect(p.path)}
+                        disabled={packBusy !== ""}
+                        className="text-[11px] text-ink-soft transition hover:text-accent disabled:opacity-40"
+                      >
+                        检查并导入
+                      </button>
+                      <button
+                        onClick={() => void api.openFolder(p.path).catch(() => {})}
+                        className="text-[11px] text-ink-soft transition hover:text-accent"
+                      >
+                        打开
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
 
           {/* 导出 */}
           <section className="mt-4 border-t border-line pt-3.5" data-export-section>

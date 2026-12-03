@@ -7,6 +7,7 @@ mod db;
 mod guard;
 mod media;
 mod paths;
+mod portable;
 mod render;
 mod review;
 mod search;
@@ -80,6 +81,11 @@ pub fn run() {
             commands::grade_review,
             commands::undo_grade,
             commands::db_guard_state,
+            commands::data_dir_info,
+            commands::export_tiku_pack,
+            commands::list_tiku_packs,
+            commands::inspect_tiku_pack,
+            commands::import_tiku_pack,
             commands::consolidate_queue,
             commands::consolidate_result,
             commands::consolidate_settings,

@@ -55,7 +55,7 @@ pub struct ExportResult {
 
 /// `tiku-YYYYMMDD-HHMMSS`。时间取自 SQLite 的本地时间，
 /// 省得为格式化日期再引一个 chrono。
-fn stamp(conn: &Connection) -> String {
+pub(crate) fn stamp(conn: &Connection) -> String {
     conn.query_row(
         "SELECT strftime('%Y%m%d-%H%M%S', 'now', 'localtime')",
         [],

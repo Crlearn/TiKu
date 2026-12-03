@@ -646,19 +646,46 @@ pub fn restore_backup(
         &data.join("backups"),
         &crate::media::media_dir(),
     )?;
-    // 换进来的是另一份库：护栏状态整体重算，别再挂着上一份的提示
+    reset_guard_after_swap(&db, &conn);
+    Ok(out)
+}
+
+/// `.tiku` 题库包：整库替换。
+///
+/// 包先解到临时目录、逐文件校验，全部通过才动现有库；替换路径与恢复备份完全一致
+/// （`restore_from` 会先留一份「恢复前-…」的现场）。
+#[tauri::command]
+pub fn import_tiku_pack(
+    db: State<Db>,
+    path: String,
+) -> Result<crate::portable::ImportResult, String> {
+    let mut conn = lock(&db)?;
+    let data = crate::data_dir();
+    guard::unlock_read_only(&conn);
+    let out = crate::portable::import_pack(
+        &mut conn,
+        &data.join("tiku.db"),
+        std::path::Path::new(&path),
+        &data.join("backups"),
+        &crate::media::media_dir(),
+    )?;
+    reset_guard_after_swap(&db, &conn);
+    Ok(out)
+}
+
+/// 换掉库之后，护栏状态要整体重算：别让上一份库的只读/回退提示挂在新库上。
+fn reset_guard_after_swap(db: &State<Db>, conn: &rusqlite::Connection) {
     if let Ok(mut st) = db.1.lock() {
         *st = guard::GuardState {
-            version: guard::user_version(&conn).unwrap_or(0),
+            version: guard::user_version(conn).unwrap_or(0),
             ..Default::default()
         };
-        if let Some((detail, full)) = db::recheck(&conn) {
+        if let Some((detail, full)) = db::recheck(conn) {
             st.read_only = true;
             st.integrity = Some(detail);
             st.full_check = Some(full);
         }
     }
-    Ok(out)
 }
 
 /// 启动护栏状态：是否只读保护、迁移有没有回退、完整性明细。
@@ -668,6 +695,38 @@ pub fn db_guard_state(db: State<Db>) -> Result<guard::GuardState, String> {
         .lock()
         .map(|s| s.clone())
         .map_err(|e| format!("db lock failed: {e}"))
+}
+
+/// 数据目录是从哪来的。位置文件丢了、回退到旧路径时，界面必须把这条显示出来。
+#[tauri::command]
+pub fn data_dir_info() -> crate::paths::DirInfo {
+    crate::paths::info()
+}
+
+/// 打一个 `.tiku` 包到 `<dir>/导出/`。
+#[tauri::command]
+pub fn export_tiku_pack(
+    db: State<Db>,
+    dir: String,
+) -> Result<crate::portable::PackResult, String> {
+    let conn = lock(&db)?;
+    crate::portable::export_pack(
+        &conn,
+        std::path::Path::new(&dir),
+        &crate::media::media_dir(),
+    )
+}
+
+/// `<dir>/导出/` 下已有的 `.tiku` 包。
+#[tauri::command]
+pub fn list_tiku_packs(dir: String) -> Vec<crate::portable::PackEntry> {
+    crate::portable::list_packs(std::path::Path::new(&dir))
+}
+
+/// 导入前先看一眼：哪个版本、多少内容、包完不完整。
+#[tauri::command]
+pub fn inspect_tiku_pack(path: String) -> Result<crate::portable::PackInfo, String> {
+    crate::portable::inspect_pack(std::path::Path::new(&path))
 }
 
 #[tauri::command]

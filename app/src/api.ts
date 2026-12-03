@@ -11,6 +11,7 @@ import type {
   ConsolidateSettings,
   DbGuard,
   DeckNode,
+  DirInfo,
   DeckLimits,
   DeckStats,
   ExportOptions,
@@ -30,6 +31,10 @@ import type {
   SearchResult,
   SyncDir,
   TagStat,
+  TikuImportResult,
+  TikuPackEntry,
+  TikuPackInfo,
+  TikuPackResult,
   TrashItems,
   UndoOutcome,
   UploadResult,
@@ -193,6 +198,17 @@ export const api = {
   restoreBackup: (path: string) => invoke<RestoreResult>("restore_backup", { path }),
   /** 启动护栏状态：只读保护 / 迁移回退 / 完整性明细 */
   guardState: () => invoke<DbGuard>("db_guard_state"),
+  /** 数据目录是从哪解析出来的（位置文件丢了会带上 warning） */
+  dataDirInfo: () => invoke<DirInfo>("data_dir_info"),
+
+  /** 打一个 `.tiku` 题库包到 `<dir>/导出/` */
+  exportTikuPack: (dir: string) => invoke<TikuPackResult>("export_tiku_pack", { dir }),
+  /** `<dir>/导出/` 下已有的 `.tiku` 包 */
+  listTikuPacks: (dir: string) => invoke<TikuPackEntry[]>("list_tiku_packs", { dir }),
+  /** 导入前先看一眼：版本、数量、包完不完整 */
+  inspectTikuPack: (path: string) => invoke<TikuPackInfo>("inspect_tiku_pack", { path }),
+  /** 整库替换式导入；现有库会先自动备份 */
+  importTikuPack: (path: string) => invoke<TikuImportResult>("import_tiku_pack", { path }),
   /** 在文件管理器里打开目录/文件 */
   openFolder: (path: string) => invoke<void>("open_folder", { path }),
 
