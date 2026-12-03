@@ -1,3 +1,5 @@
+mod anki;
+mod anki_html;
 mod backup;
 mod baidu;
 mod commands;
@@ -86,6 +88,8 @@ pub fn run() {
             commands::list_export_files,
             commands::inspect_import,
             commands::import_merge,
+            commands::inspect_apkg,
+            commands::import_apkg,
             commands::export_tiku_pack,
             commands::list_tiku_packs,
             commands::inspect_tiku_pack,

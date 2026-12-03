@@ -102,6 +102,8 @@ export function BackupModal({
   const [importNotice, setImportNotice] = useState<Notice>(null);
   /** 已经检查过、等用户确认的合并计划 */
   const [importPlan, setImportPlan] = useState<ImportOutcome | null>(null);
+  /** 选中的是 Anki 牌组（.apkg）还是一份 JSON 导出：两条命令，共用同一个确认框 */
+  const isApkg = importPath.toLowerCase().endsWith(".apkg");
   /** 重复的卡也照样导（「保留两份」） */
   const [keepDup, setKeepDup] = useState(false);
   const [scope, setScope] = useState<"all" | "deck" | "picked">("all");
@@ -644,7 +646,9 @@ export function BackupModal({
       setImportNotice(null);
       setImportPlan(null);
       try {
-        const out = await api.inspectImport(importPath, keep);
+        const out = importPath.toLowerCase().endsWith(".apkg")
+          ? await api.inspectApkg(importPath, keep)
+          : await api.inspectImport(importPath, keep);
         if (out.plan.problems.length > 0) {
           setImportNotice({
             kind: "err",
@@ -667,12 +671,17 @@ export function BackupModal({
     setImportBusy("apply");
     setImportNotice(null);
     try {
-      const out = await api.importMerge(importPlan.plan.path, keepDup);
+      const path = importPlan.plan.path;
+      const out = path.toLowerCase().endsWith(".apkg")
+        ? await api.importApkg(path, keepDup)
+        : await api.importMerge(path, keepDup);
       const r = out.report;
       const parts = [`已导入 ${r.cardsAdded} 张卡`];
       if (r.cardsSkipped > 0) parts.push(`${r.cardsSkipped} 张重复已跳过`);
       if (r.decksCreated > 0) parts.push(`新建 ${r.decksCreated} 个卡组`);
       if (r.notetypesCreated > 0) parts.push(`新建 ${r.notetypesCreated} 个题型`);
+      if (r.mediaAdded > 0) parts.push(`图片落盘 ${r.mediaAdded} 张`);
+      if (r.mediaReused > 0) parts.push(`复用已有图片 ${r.mediaReused} 张`);
       const missing =
         r.missingMedia.length > 0
           ? `。另有 ${r.missingMedia.length} 张图本机没有，对应卡片会缺图`
@@ -1043,16 +1052,18 @@ export function BackupModal({
           {/* 合并导入：把一份 JSON 导出并进来，现有数据不动 */}
           <section className="mt-4 border-t border-line pt-3.5" data-import-section>
             <div className="flex flex-wrap items-baseline gap-x-2">
-              <p className="text-[11.5px] tracking-wide text-ink-faint">从导出文件导入（合并）</p>
+              <p className="text-[11.5px] tracking-wide text-ink-faint">
+                从导出文件 / Anki 牌组导入（合并）
+              </p>
               <span className="text-[11px] text-ink-faint">
-                并进当前库，同名卡组自动合并；重复的卡按内容识别
+                并进当前库，同名卡组自动合并；重复的卡按内容识别，图片按内容去重
               </span>
             </div>
 
             {exports.length === 0 ? (
               <p className="mt-2 text-[11.5px] leading-relaxed text-ink-faint">
-                导出目录里还没有 JSON 导出。先在上面「导出」里导一份（勾上富文本才无损），
-                或直接用 .tiku 题库包整库替换。
+                导出目录里还没有可导入的文件。先在上面「导出」里导一份 JSON（勾上富文本才无损），
+                或把 Anki 导出的 .apkg 放进这个目录（Anki 里要勾「支持旧版 Anki 版本」）。
               </p>
             ) : (
               <>
@@ -1128,6 +1139,21 @@ export function BackupModal({
                       )}
                     </p>
 
+                    {importPlan.plan.mediaTotal > 0 && (
+                      <p className="mt-0.5" data-import-media>
+                        媒体 <span className="tabular-nums">{importPlan.plan.mediaTotal}</span> 个：
+                        新增 <span className="tabular-nums">{importPlan.plan.mediaNew}</span>、
+                        本地已有 <span className="tabular-nums">{importPlan.plan.mediaReused}</span>
+                        {importPlan.plan.mediaUnsupported > 0 && (
+                          <>
+                            、不支持{" "}
+                            <span className="tabular-nums">{importPlan.plan.mediaUnsupported}</span>
+                          </>
+                        )}
+                        。
+                      </p>
+                    )}
+
                     {importPlan.plan.perDeck.length > 1 && (
                       <ul className="mt-1 max-h-24 overflow-y-auto opacity-80">
                         {importPlan.plan.perDeck.slice(0, 12).map((d) => (
@@ -1169,7 +1195,11 @@ export function BackupModal({
                     {importPlan.plan.cardsNew === 0 && importPlan.plan.decksNew === 0 ? (
                       // 一条都不会写：留在那儿点一下什么都不发生，比没有按钮更糟
                       <div className="mt-1.5 flex items-center gap-2">
-                        <span className="opacity-80">这份文件的内容本地都有了，没有需要导入的。</span>
+                        <span className="opacity-80">
+                          {isApkg
+                            ? "这个牌组的内容本地都有了，没有需要导入的。"
+                            : "这份文件的内容本地都有了，没有需要导入的。"}
+                        </span>
                         <button
                           onClick={() => setImportPlan(null)}
                           className="text-[11.5px] text-[#8a6a1f]/80 transition hover:underline"

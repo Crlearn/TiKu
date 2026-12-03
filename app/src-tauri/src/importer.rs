@@ -64,6 +64,33 @@ pub struct Source {
 }
 
 impl Source {
+    /// 由别的来源（`.apkg`）在内存里拼出一份等价结构。
+    ///
+    /// 合并的四条硬规则全部实现在 `Merger` 里，来源只要能把内容摊成
+    /// 「卡组 / 题型 / 卡片」三张表，就能白拿去重、卡组按名合并与整批事务。
+    /// 这也是 `.apkg` 不另写一套合并逻辑的原因。
+    pub(crate) fn from_parts(
+        path: String,
+        bytes: u64,
+        format: String,
+        schema_version: i64,
+        exported_at_text: Option<String>,
+        decks: Vec<Value>,
+        notetypes: Vec<Value>,
+        cards: Vec<Value>,
+    ) -> Self {
+        Source {
+            path,
+            bytes,
+            format,
+            schema_version,
+            exported_at_text,
+            decks,
+            notetypes,
+            cards,
+        }
+    }
+
     /// 读文件 + 解析 + 结构层面的硬校验。这一步不碰库。
     pub fn read(path: &Path) -> Result<Self, String> {
         let meta =
@@ -160,6 +187,13 @@ pub struct Plan {
     pub cards_new: usize,
     pub cards_duplicate: usize,
 
+    /// 带媒体的来源（`.apkg`）才有：包里的媒体文件总数 / 需要落盘的新文件 /
+    /// 本地已有同内容可复用 / 不支持的类型（音频、视频、PDF 等）
+    pub media_total: usize,
+    pub media_new: usize,
+    pub media_reused: usize,
+    pub media_unsupported: usize,
+
     /// 按卡组拆开的新卡 / 重复数，确认框里展开用
     pub per_deck: Vec<DeckPlan>,
     /// 致命问题：非空就不允许导入
@@ -177,13 +211,22 @@ pub struct Report {
     pub notetypes_created: usize,
     /// 卡片引用了、但媒体目录里没有的图片（导进去会缺图）
     pub missing_media: Vec<String>,
+    /// 这次实际落盘的新媒体文件数 / 复用本地同内容文件数
+    pub media_added: usize,
+    pub media_reused: usize,
 }
 
-/// 导入选项。目前只有一条：重复的要怎么处理。
+/// 导入选项。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
     /// 重复的卡片也照样导入（用户明确要「保留两份」时的行为）
     pub keep_duplicates: bool,
+    /// 题型字段对不上时，宁可另建一个题型也不复用同名的。
+    ///
+    /// 本程序自己的 JSON 导出里，同名同类型题型的字段一定一致，复用是对的；
+    /// 但 `.apkg` 来自外部，Anki 的「填空」和本机的「填空」完全可能字段不同，
+    /// 复用会让所有内容落在不存在的字段上、整张卡变空白。
+    pub strict_notetype: bool,
 }
 
 // ------------------------------------------------------------
@@ -333,6 +376,14 @@ fn field_names(fields: &Value) -> Vec<String> {
     v.into_iter().map(|(_, n)| n).collect()
 }
 
+/// 外部字段里有、本地没有的那些（会导致内容显示为空）。
+fn lost_fields<'a>(ext: &'a [String], local: &[String]) -> Vec<&'a str> {
+    ext.iter()
+        .filter(|n| !local.contains(n))
+        .map(|s| s.as_str())
+        .collect()
+}
+
 /// 纯文本字段补成最小 doc。关掉富文本导出的文件长这样，直接插字符串
 /// 编辑器打开是空白的，所以至少得包成一个段落。
 fn as_doc(v: &Value) -> Value {
@@ -387,6 +438,9 @@ struct Merger<'a> {
     used_fp: HashSet<String>,
     /// 本地媒体目录里已有的文件名
     media_have: HashSet<String>,
+    /// 本次导入会落盘、但干跑时还不在磁盘上的媒体 id（`.apkg` 用内容哈希
+    /// 预先算出确定 id，所以预览与执行两张名单完全一致，不会误报缺图）
+    assumed_media: HashSet<String>,
 
     plan: Plan,
     per_deck: BTreeMap<String, (usize, usize)>,
@@ -403,6 +457,7 @@ impl<'a> Merger<'a> {
         source: &Source,
         opt: Options,
         create: bool,
+        assumed_media: &HashSet<String>,
     ) -> Result<Self, String> {
         let mut ext_decks = HashMap::new();
         for d in &source.decks {
@@ -474,6 +529,10 @@ impl<'a> Merger<'a> {
             cards_total: source.cards.len(),
             cards_new: 0,
             cards_duplicate: 0,
+            media_total: 0,
+            media_new: 0,
+            media_reused: 0,
+            media_unsupported: 0,
             per_deck: Vec::new(),
             problems: Vec::new(),
             notes: Vec::new(),
@@ -504,6 +563,7 @@ impl<'a> Merger<'a> {
             local_fp: local_fingerprints(conn)?,
             used_fp: HashSet::new(),
             media_have,
+            assumed_media: assumed_media.clone(),
             plan,
             per_deck: BTreeMap::new(),
             created_decks: 0,
@@ -604,48 +664,43 @@ impl<'a> Merger<'a> {
         let ext_fields = n.fields.clone();
         let ext_templates = n.templates.clone();
 
-        let found: Option<(String, String)> = self
-            .conn
-            .query_row(
-                "SELECT id, fields FROM notetype
-                  WHERE deleted = 0 AND name = ?1 AND type = ?2
-                  ORDER BY created_at LIMIT 1",
-                params![name, ty],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-
-        let local = match found {
-            Some((id, local_fields_raw)) => {
-                // 字段对不上会让内容显示为空。但只报「外部有、本地没有」这一种：
-                // 本地多出的字段（常见是导出时关掉了「解析」）只是这张卡缺解析，
-                // 拿它去警告用户等于每次导入都吵一句没用的。
-                let local_fields: Value =
-                    serde_json::from_str(&local_fields_raw).unwrap_or(Value::Null);
-                let local_names = field_names(&local_fields);
-                let lost: Vec<&String> = ext_names
-                    .iter()
-                    .filter(|n| !local_names.contains(n))
-                    .collect();
-                if !lost.is_empty() {
-                    let note = format!(
-                        "题型「{name}」里本机没有字段 [{}]，这些内容导入后会显示为空",
-                        lost.iter()
-                            .map(|s| s.as_str())
-                            .collect::<Vec<_>>()
-                            .join("、")
-                    );
-                    if !self.plan.notes.contains(&note) {
-                        self.plan.notes.push(note);
+        // 先按名字 + 类型找本地的。
+        // 字段对不上会让内容显示为空，所以要比字段名；但只报「外部有、本地没有」这一种：
+        // 本地多出的字段（常见是导出时关掉了「解析」）只是这张卡缺解析，
+        // 拿它去警告用户等于每次导入都吵一句没用的。
+        let mut create_name = name.clone();
+        let mut reuse: Option<String> = None;
+        if let Some((id, local_names)) = self.query_notetype(&name, &ty)? {
+            let lost = lost_fields(&ext_names, &local_names);
+            if lost.is_empty() {
+                reuse = Some(id);
+            } else if !self.opt.strict_notetype {
+                let note = format!(
+                    "题型「{name}」里本机没有字段 [{}]，这些内容导入后会显示为空",
+                    lost.join("、")
+                );
+                if !self.plan.notes.contains(&note) {
+                    self.plan.notes.push(note);
+                }
+                reuse = Some(id);
+            } else {
+                // 严格模式（`.apkg`）：名字撞了但字段对不上 → 另建一个，
+                // 别把整份内容灌到不存在的字段里变成空白卡
+                create_name = format!("{name}（Anki）");
+                if let Some((alt_id, alt_names)) = self.query_notetype(&create_name, &ty)? {
+                    if lost_fields(&ext_names, &alt_names).is_empty() {
+                        reuse = Some(alt_id);
                     }
                 }
-                id
             }
+        }
+
+        let local = match reuse {
+            Some(id) => id,
             None => {
                 self.plan.notetypes_new += 1;
                 if self.create {
-                    match self.insert_notetype(&name, &ty, &ext_fields, &ext_templates) {
+                    match self.insert_notetype(&create_name, &ty, &ext_fields, &ext_templates) {
                         Ok(id) => {
                             self.created_notes += 1;
                             id
@@ -660,6 +715,25 @@ impl<'a> Merger<'a> {
 
         self.note_map.insert(ext_id.to_string(), local.clone());
         Ok(local)
+    }
+
+    /// 按名字 + 类型查本地题型，返回（id, 字段名）。
+    fn query_notetype(&self, name: &str, ty: &str) -> Result<Option<(String, Vec<String>)>, String> {
+        let found: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, fields FROM notetype
+                  WHERE deleted = 0 AND name = ?1 AND type = ?2
+                  ORDER BY created_at LIMIT 1",
+                params![name, ty],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(found.map(|(id, raw)| {
+            let fields: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            (id, field_names(&fields))
+        }))
     }
 
     fn insert_notetype(
@@ -686,6 +760,11 @@ impl<'a> Merger<'a> {
             )
             .map_err(|e| format!("新建题型「{name}」失败：{e}"))?;
         Ok(id)
+    }
+
+    /// 这张图「导进去就会有」吗：本机已有，或本次会按确定 id 落盘。
+    fn has_media(&self, id: &str) -> bool {
+        self.media_have.contains(id) || self.assumed_media.contains(id)
     }
 
     fn one_card(&mut self, row: &Value, now: i64) -> Result<(), String> {
@@ -728,7 +807,7 @@ impl<'a> Merger<'a> {
             let mut ids = HashSet::new();
             media::collect_asset_ids(&raw_fields, &mut ids);
             for id in ids {
-                if !self.media_have.contains(&id) {
+                if !self.has_media(&id) {
                     self.missing_media.insert(id);
                 }
             }
@@ -757,7 +836,7 @@ impl<'a> Merger<'a> {
         let mut ids = HashSet::new();
         media::collect_asset_ids(&fields, &mut ids);
         for id in ids {
-            if !self.media_have.contains(&id) {
+            if !self.has_media(&id) {
                 self.missing_media.insert(id);
             }
         }
@@ -812,6 +891,9 @@ impl<'a> Merger<'a> {
                 decks_created: self.created_decks,
                 notetypes_created: self.created_notes,
                 missing_media,
+                // 媒体统计只有带媒体的来源（`.apkg`）知道，由那一层回填
+                media_added: 0,
+                media_reused: 0,
             },
         })
     }
@@ -826,19 +908,39 @@ pub struct Outcome {
 
 /// 预检：不写库，只算「会发生什么」。界面据此弹确认框。
 pub fn inspect(conn: &Connection, source: &Source, opt: Options) -> Result<Outcome, String> {
-    Merger::new(conn, source, opt, false)?.run(source)
+    inspect_with_media(conn, source, opt, &HashSet::new())
+}
+
+/// 预检，并告诉合并内核「这些媒体 id 执行时会出现」。
+pub fn inspect_with_media(
+    conn: &Connection,
+    source: &Source,
+    opt: Options,
+    assumed_media: &HashSet<String>,
+) -> Result<Outcome, String> {
+    Merger::new(conn, source, opt, false, assumed_media)?.run(source)
 }
 
 /// 执行合并。**调用方负责开事务**——整批要么全进，要么一个字节不进。
 pub fn apply(conn: &Connection, source: &Source, opt: Options) -> Result<Outcome, String> {
-    Merger::new(conn, source, opt, true)?.run(source)
+    apply_with_media(conn, source, opt, &HashSet::new())
+}
+
+/// 执行合并，媒体名单同 [`inspect_with_media`]。
+pub fn apply_with_media(
+    conn: &Connection,
+    source: &Source,
+    opt: Options,
+    assumed_media: &HashSet<String>,
+) -> Result<Outcome, String> {
+    Merger::new(conn, source, opt, true, assumed_media)?.run(source)
 }
 
 // ------------------------------------------------------------
 // 目录里已有的导出文件
 // ------------------------------------------------------------
 
-/// 列出 `<dir>/导出/` 下的 JSON 导出，给界面选。
+/// 列出 `<dir>/导出/` 下可导入的文件（本程序导出的 JSON、Anki 牌组 `.apkg`），给界面选。
 pub fn list_exports(dir: &Path) -> Vec<crate::portable::PackEntry> {
     let out_dir = dir.join("导出");
     let Ok(rd) = fs::read_dir(&out_dir) else {
@@ -850,7 +952,10 @@ pub fn list_exports(dir: &Path) -> Vec<crate::portable::PackEntry> {
         if !path.is_file() {
             continue;
         }
-        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+        let Some(ext) = path.extension().and_then(|x| x.to_str()) else {
+            continue;
+        };
+        if !matches!(ext.to_ascii_lowercase().as_str(), "json" | "apkg") {
             continue;
         }
         let meta = match e.metadata() {
@@ -1030,6 +1135,7 @@ mod tests {
 
         let keep = Options {
             keep_duplicates: true,
+            strict_notetype: false,
         };
         let tx = conn.unchecked_transaction().unwrap();
         let out = apply(&tx, &src, keep).unwrap();

@@ -483,6 +483,11 @@ export interface ImportPlan {
   cardsTotal: number;
   cardsNew: number;
   cardsDuplicate: number;
+  /** 带媒体的来源（.apkg）：包里媒体总数 / 要新落盘 / 本地已有可复用 / 不支持的类型 */
+  mediaTotal: number;
+  mediaNew: number;
+  mediaReused: number;
+  mediaUnsupported: number;
   perDeck: ImportDeckPlan[];
   /** 非空即不允许导入 */
   problems: string[];
@@ -494,8 +499,11 @@ export interface ImportReport {
   cardsSkipped: number;
   decksCreated: number;
   notetypesCreated: number;
-  /** 引用了但本机没有的图片 id */
+  /** 引用了但本机没有的图片 id（Anki 来源是文件名） */
   missingMedia: string[];
+  /** 这次实际落盘 / 复用本地同内容文件的媒体数 */
+  mediaAdded: number;
+  mediaReused: number;
 }
 
 export interface ImportOutcome {

@@ -753,7 +753,7 @@ pub fn inspect_import(
     crate::importer::inspect(
         &conn,
         &source,
-        crate::importer::Options { keep_duplicates },
+        crate::importer::Options { keep_duplicates, strict_notetype: false },
     )
 }
 
@@ -769,7 +769,7 @@ pub fn import_merge(
         return Err("数据库正在只读保护中，不能导入。请先在备份面板恢复一份完好的库".to_string());
     }
     let source = crate::importer::Source::read(std::path::Path::new(&path))?;
-    let opt = crate::importer::Options { keep_duplicates };
+    let opt = crate::importer::Options { keep_duplicates, strict_notetype: false };
 
     // 先预检一遍：致命问题（结构版本太新、文件不完整）在开事务之前就拦住，
     // 免得事务里写了一半才发现要回滚
@@ -784,6 +784,41 @@ pub fn import_merge(
     let out = crate::importer::apply(&tx, &source, opt)?;
     tx.commit().map_err(|e| format!("提交失败，已回滚：{e}"))?;
     Ok(out)
+}
+
+/// Anki `.apkg` 预检：解包 + 算媒体 id + 跑一遍合并内核，不写库也不写媒体。
+#[tauri::command]
+pub fn inspect_apkg(
+    db: State<Db>,
+    path: String,
+    keep_duplicates: bool,
+) -> Result<crate::importer::Outcome, String> {
+    let conn = lock(&db)?;
+    crate::anki::inspect(
+        &conn,
+        std::path::Path::new(&path),
+        crate::importer::Options { keep_duplicates, strict_notetype: false },
+        &crate::media::media_dir(),
+    )
+}
+
+/// 导入 Anki 牌组。库走一个事务，媒体写在事务外；任何一步失败连媒体一起清。
+#[tauri::command]
+pub fn import_apkg(
+    db: State<Db>,
+    path: String,
+    keep_duplicates: bool,
+) -> Result<crate::importer::Outcome, String> {
+    let conn = lock(&db)?;
+    if db.1.lock().map(|s| s.read_only).unwrap_or(false) {
+        return Err("数据库正在只读保护中，不能导入。请先在备份面板恢复一份完好的库".to_string());
+    }
+    crate::anki::import(
+        &conn,
+        std::path::Path::new(&path),
+        crate::importer::Options { keep_duplicates, strict_notetype: false },
+        &crate::media::media_dir(),
+    )
 }
 
 // ---------------- 云同步（WebDAV） ----------------

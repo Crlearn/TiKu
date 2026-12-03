@@ -24,7 +24,7 @@ pub fn media_dir() -> PathBuf {
 }
 
 /// 按文件头判断格式。只认位图：SVG 可以内嵌脚本，作为「图片」收进来没有意义。
-fn sniff_ext(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff_ext(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
         [0x89, b'P', b'N', b'G', ..] => Some("png"),
         [0xFF, 0xD8, 0xFF, ..] => Some("jpg"),
@@ -51,7 +51,7 @@ pub fn mime_of(id: &str) -> &'static str {
 
 /// 只接受 `hex-uuid.ext`。`read_bytes` 拿它拼路径，任何 `..`、分隔符、绝对路径
 /// 都必须在这里被挡住，否则前端一句 `read_media("../../tiku.db")` 就能读库文件。
-fn is_safe_id(id: &str) -> bool {
+pub(crate) fn is_safe_id(id: &str) -> bool {
     let Some((stem, ext)) = id.rsplit_once('.') else {
         return false;
     };
@@ -116,6 +116,20 @@ pub(crate) fn collect_asset_ids(v: &serde_json::Value, out: &mut HashSet<String>
             }
         }
         serde_json::Value::Object(map) => {
+            // doc JSON 里的图片节点是 `{"type":"image","attrs":{"asset":"<id>"}}`，
+            // 不带 `asset:` 前缀。只认字符串里的 `asset:` 会漏掉编辑器插入的所有图
+            // ——GC 会当成孤儿删掉、打包会漏带，所以这里显式认一下。
+            if map.get("type").and_then(|v| v.as_str()) == Some("image") {
+                if let Some(id) = map
+                    .get("attrs")
+                    .and_then(|a| a.get("asset"))
+                    .and_then(|v| v.as_str())
+                {
+                    if is_safe_id(id) {
+                        out.insert(id.to_string());
+                    }
+                }
+            }
             for item in map.values() {
                 collect_asset_ids(item, out);
             }
@@ -246,6 +260,25 @@ mod tests {
         assert!(save_bytes(&dir, b"hello world").is_err());
         assert!(save_bytes(&dir, b"").is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collects_ids_from_doc_nodes_and_markers() {
+        let id = "8f14e45f-ceea-4670-8b5d-1a2b3c4d5e6f.png";
+        let doc = serde_json::json!({
+            "type": "doc",
+            "content": [{
+                "type": "paragraph",
+                "content": [
+                    { "type": "image", "attrs": { "asset": id, "alt": "图" } },
+                    { "type": "text", "text": format!("![旧写法](asset:{id})") }
+                ]
+            }]
+        });
+        let mut ids = HashSet::new();
+        collect_asset_ids(&doc, &mut ids);
+        assert_eq!(ids.len(), 1, "两种写法指的是同一张图: {ids:?}");
+        assert!(ids.contains(id));
     }
 
     #[test]

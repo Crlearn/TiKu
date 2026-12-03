@@ -207,6 +207,12 @@ export const api = {
   /** 合并导入：整批一个事务，失败全部回滚 */
   importMerge: (path: string, keepDuplicates: boolean) =>
     invoke<ImportOutcome>("import_merge", { path, keepDuplicates }),
+  /** Anki `.apkg` 预检（媒体只算 id，不落盘） */
+  inspectApkg: (path: string, keepDuplicates: boolean) =>
+    invoke<ImportOutcome>("inspect_apkg", { path, keepDuplicates }),
+  /** Anki `.apkg` 导入：库一个事务，媒体写在事务外，失败一起清 */
+  importApkg: (path: string, keepDuplicates: boolean) =>
+    invoke<ImportOutcome>("import_apkg", { path, keepDuplicates }),
 
   /** 启动护栏状态：只读保护 / 迁移回退 / 完整性明细 */
   guardState: () => invoke<DbGuard>("db_guard_state"),

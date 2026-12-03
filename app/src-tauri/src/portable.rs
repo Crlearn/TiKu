@@ -759,6 +759,52 @@ mod tests {
         let _ = fs::remove_dir_all(&dst);
     }
 
+    /// 编辑器保存的图片是 doc 节点（`attrs.asset`），不是 `![..](asset:..)` 字符串。
+    /// 打包必须两种都认，否则换机会丢图（这条是 P0-6 期间补的回归）。
+    #[test]
+    fn pack_includes_images_inside_doc_json() {
+        let dir = temp_base("docimg");
+        let media = dir.join("media");
+        fs::create_dir_all(&media).unwrap();
+        let img = "22222222-2222-4222-8222-222222222222.png";
+        fs::write(media.join(img), b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let db = crate::db::Db::open(&dir.join("tiku.db")).unwrap();
+        let conn = db.0.lock().unwrap();
+        let deck = crate::db::create_deck(&conn, "doc 图", None).unwrap();
+        let nt: String = conn
+            .query_row("SELECT id FROM notetype WHERE type = 'QA'", [], |r| r.get(0))
+            .unwrap();
+        crate::db::create_card(
+            &conn,
+            &deck.id,
+            &nt,
+            serde_json::json!({
+                "问题": {
+                    "type": "doc",
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [
+                            { "type": "text", "text": "看图" },
+                            { "type": "image", "attrs": { "asset": img, "alt": "图" } }
+                        ]
+                    }]
+                },
+                "答案": "在图里"
+            }),
+            vec![],
+        )
+        .unwrap();
+
+        let res = export_pack(&conn, &dir, &media).unwrap();
+        assert_eq!(res.counts.media, 1, "doc 里的图没被打进包");
+        assert!(res.missing_media.is_empty());
+
+        drop(conn);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn pack_detects_tampered_payload() {
         let src = temp_base("tamper");
