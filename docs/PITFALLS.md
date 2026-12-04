@@ -116,6 +116,10 @@
 46. **重建表后自己验外键**。拷完立刻跑 `SELECT COUNT(*) FROM pragma_foreign_key_check('review')`，不干净就返回错误走回退——不然会留下一个「能打开但引用悬空」的库。
 47. **数索引别用 `LIKE 'idx_review_%'`**。`idx_review_log_card` / `idx_review_log_time` 也会命中，断言会得到 5 而不是 3。用 `name IN (...)` 精确列表。
 48. **多模板出卡后，所有按 `(card_id, cloze_gid)` 定位的 SQL 都要加 `template_ord`**。少加一处就是「评一个模板把另一个也评了」，而且不会报错——`review` 主键里 `template_ord` 靠前的行会先被命中。`grade` / `preview` / `undo_last_grade` / `consolidate::apply_result` 是必须改的四处。
+49. **导出 CSV 是「标记文本」，不是 HTML**。回灌时不能直接丢给 `anki_html::to_doc`：导出写的是 `$x$` / `$$x$$` / `![alt](asset:id)` / ` ``` ` 围栏，而那份解析器认的是 Anki 的 `\(…\)`、`<img>`。要另写一份逆运算（`csv_import::marker_to_doc`），否则公式和图片会原样显示成一串符号。
+50. **CSV 回灌必须 `strict_notetype`**。本地已有同名题型但字段不同（本机「填空」是「内容」，CSV 里是「正面 / 背面」）时复用它，整行内容会落在不存在的字段上，导入不报错、库里全是空白卡。`Options.alias_suffix` 让后缀可配（Anki 用「（Anki）」，CSV 用「（CSV）」）。
+51. **`__TAURI_INTERNALS__.invoke` 是 `writable: false, configurable: false`**，patch 不掉。原生文件框没法用 CDP 绕过：`Object.defineProperty` 会静默失败，然后真的弹出模态框把脚本卡死在 `send()` 里。验证要走产品本身已有的入口（例如「导出目录里的表格」下拉），别在这上面耗时间。
+52. **未闭合引号会吞掉文件剩余部分**。这是 RFC 4180 的标准行为，不是 bug；`parse_csv` 不为此报错（Excel 手改的文件常有半截引号）。断言别写成「第二行还是两个单元格」。
 
 
 ## 八. 云同步（WebDAV / 百度网盘）

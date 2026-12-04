@@ -4,7 +4,7 @@ import {
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { ChevronDown, ChevronRight, Database, Hash, History, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Database, FileSpreadsheet, Hash, History, Trash2, X } from "lucide-react";
 import type { DeckNode, DeckStats, TagStat } from "../types";
 
 interface Props {
@@ -36,6 +36,8 @@ interface Props {
   /** 折叠 / 展开一个卡组（写进 deck.collapsed） */
   onToggleCollapse: (deck: DeckNode) => void;
   onOpenBackup: () => void;
+  /** 打开 CSV 导入向导（逐列映射，跟「数据与备份」分开） */
+  onOpenCsv: () => void;
   /** 打开历史复习记录 */
   onOpenReviewLog: () => void;
   /** 打开回收站 */
@@ -93,6 +95,7 @@ export function Sidebar({
   onMoveDeck,
   onToggleCollapse,
   onOpenBackup,
+  onOpenCsv,
   onOpenReviewLog,
   onOpenTrash,
   onClose,
@@ -425,6 +428,15 @@ export function Sidebar({
       >
         <Database size={13} strokeWidth={1.7} />
         数据与备份
+      </button>
+      <button
+        onClick={onOpenCsv}
+        title="把 CSV 表格按列映射成本程序的卡片"
+        data-open-csv
+        className="mx-2 flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-[12px] text-ink-faint transition hover:bg-black/[0.03] hover:text-ink-soft"
+      >
+        <FileSpreadsheet size={13} strokeWidth={1.7} />
+        导入 CSV
       </button>
       <button
         onClick={onOpenReviewLog}

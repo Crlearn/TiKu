@@ -864,6 +864,7 @@ pub fn inspect(
     let opt = Options {
         keep_duplicates: opt.keep_duplicates,
         strict_notetype: true,
+        alias_suffix: "（Anki）",
     };
     let mut out = importer::inspect_with_media(conn, &low.source, opt, &store.assumed())?;
     decorate(&mut out, &low, &store);
@@ -883,6 +884,7 @@ pub fn import(
     let opt = Options {
         keep_duplicates: opt.keep_duplicates,
         strict_notetype: true,
+        alias_suffix: "（Anki）",
     };
 
     // 先预检：结构问题在写任何东西之前就拦住

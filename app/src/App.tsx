@@ -18,6 +18,7 @@ import type {
 import { CardList } from "./components/CardList";
 import { CardDetailModal } from "./components/CardDetailModal";
 import { BackupModal } from "./components/BackupModal";
+import { CsvImportModal } from "./components/CsvImportModal";
 import { ConfirmDialog, type DialogSpec } from "./components/ConfirmDialog";
 import { ConsolidateScreen } from "./components/ConsolidateScreen";
 import { ContextMenu, type MenuItem } from "./components/ContextMenu";
@@ -64,6 +65,8 @@ export default function App() {
   const [backupOpen, setBackupOpen] = useState(false);
   const [reviewLogOpen, setReviewLogOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
+  /** CSV 导入向导：独立入口，不跟「数据与备份」混在一起 */
+  const [csvOpen, setCsvOpen] = useState(false);
   /** 正在改限额的卡组；null = 弹窗关闭 */
   const [limitsDeck, setLimitsDeck] = useState<DeckNode | null>(null);
   /** 备份偏好（目录、是否带图、保留份数、每日自动备份） */
@@ -975,6 +978,11 @@ export default function App() {
     void reloadAll().catch((e) => setError(String(e)));
   }, [reloadAll]);
 
+  /** CSV 导入只是加卡，不动当前浏览位置——用户多半想马上看看新卡落在哪 */
+  const handleCsvImported = useCallback(() => {
+    void reloadAll().catch((e) => setError(String(e)));
+  }, [reloadAll]);
+
   // 库坏了：数据请求基本全废，正常界面也拼不出来，单独给一页说明 + 出路。
   // 顺序必须在 `error` 之前——这时候 `error` 一定是「读库失败」，那只是症状。
   if (guard?.readOnly) {
@@ -1128,6 +1136,7 @@ export default function App() {
         }
         onMoveDeck={handleMoveDeck}
         onOpenBackup={() => setBackupOpen(true)}
+        onOpenCsv={() => setCsvOpen(true)}
         onOpenReviewLog={() => setReviewLogOpen(true)}
         onOpenTrash={() => setTrashOpen(true)}
         onClose={() => setNavOpen(false)}
@@ -1306,7 +1315,21 @@ export default function App() {
         pickedIds={[...picked]}
         onChange={setBackupCfg}
         onRestored={handleRestored}
+        onOpenCsv={() => {
+          setBackupOpen(false);
+          setCsvOpen(true);
+        }}
         onClose={() => setBackupOpen(false)}
+      />
+
+      <CsvImportModal
+        open={csvOpen}
+        decks={decks}
+        notetypes={notetypes}
+        defaultDeckId={selected}
+        dataDir={backupCfg.dir.trim() || dirInfo?.path || ""}
+        onImported={handleCsvImported}
+        onClose={() => setCsvOpen(false)}
       />
 
       <DeckLimitsModal

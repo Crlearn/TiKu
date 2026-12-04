@@ -9,6 +9,8 @@ import type {
   CloudLatest,
   ConsolidateItem,
   ConsolidateSettings,
+  CsvMapping,
+  CsvSnippet,
   DbGuard,
   DeckNode,
   DirInfo,
@@ -222,6 +224,18 @@ export const api = {
   /** Anki `.apkg` 导入：库一个事务，媒体写在事务外，失败一起清 */
   importApkg: (path: string, keepDuplicates: boolean) =>
     invoke<ImportOutcome>("import_apkg", { path, keepDuplicates }),
+
+  /** CSV 第一步：读列名与前 20 行，附一份自动猜的映射。不碰库 */
+  csvSnippet: (path: string, delimiter?: string | null, hasHeader?: boolean | null) =>
+    invoke<CsvSnippet>("csv_snippet", { path, delimiter, hasHeader }),
+  /** `<dir>/导出/` 里已有的 CSV：刚导出的那份改完可以原地导回来 */
+  listCsvFiles: (dir: string) => invoke<TikuPackEntry[]>("list_csv_files", { dir }),
+  /** CSV 第二步：按映射预检，不写库 */
+  csvPlan: (path: string, mapping: CsvMapping, keepDuplicates: boolean) =>
+    invoke<ImportOutcome>("csv_plan", { path, mapping, keepDuplicates }),
+  /** CSV 第三步：按映射导入，整批一个事务 */
+  importCsv: (path: string, mapping: CsvMapping, keepDuplicates: boolean) =>
+    invoke<ImportOutcome>("import_csv", { path, mapping, keepDuplicates }),
 
   /** 启动护栏状态：只读保护 / 迁移回退 / 完整性明细 */
   guardState: () => invoke<DbGuard>("db_guard_state"),

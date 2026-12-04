@@ -23,6 +23,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
+# CSV 导入第一步要系统文件框：只有它能把「任意路径」交回来，
+# 自己拼的目录列表（`<备份目录>/导出/`）覆盖不到桌面上的临时文件
+tauri-plugin-dialog = "2"
 # 单实例：第二个进程把已有窗口叫到前面，而不是再开一个去写同一个库
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }

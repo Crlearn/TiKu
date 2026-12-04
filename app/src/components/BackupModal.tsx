@@ -56,6 +56,8 @@ interface Props {
   onChange: (s: BackupSettings) => void;
   /** 恢复完成后要重拉整个界面：库换了，卡组/卡片/标签全都变了 */
   onRestored?: () => void;
+  /** 跳到 CSV 导入向导。CSV 要逐列映射，跟这里的「选文件 → 执行」不是一回事 */
+  onOpenCsv?: () => void;
   onClose: () => void;
 }
 
@@ -77,6 +79,7 @@ export function BackupModal({
   pickedIds,
   onChange,
   onRestored,
+  onOpenCsv,
   onClose,
 }: Props) {
   /** 实际生效的目录：留空时用后端默认的 `<data>/backups` */
@@ -1059,6 +1062,22 @@ export function BackupModal({
                 并进当前库，同名卡组自动合并；重复的卡按内容识别，图片按内容去重
               </span>
             </div>
+
+            {onOpenCsv && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-line/70 bg-[#faf8f5] px-2.5 py-2">
+                <span className="min-w-0 flex-1 text-[11.5px] leading-relaxed text-ink-faint">
+                  要导入 Excel / CSV 表格？那需要逐列指定「哪列是卡组、哪列是正面」，
+                  在单独的向导里做。
+                </span>
+                <button
+                  data-open-csv-from-backup
+                  onClick={onOpenCsv}
+                  className="shrink-0 rounded-md border border-line px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+                >
+                  打开 CSV 导入向导
+                </button>
+              </div>
+            )}
 
             {exports.length === 0 ? (
               <p className="mt-2 text-[11.5px] leading-relaxed text-ink-faint">

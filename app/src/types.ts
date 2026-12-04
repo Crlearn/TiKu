@@ -516,3 +516,38 @@ export interface ImportOutcome {
   plan: ImportPlan;
   report: ImportReport;
 }
+
+// ---------------- CSV 手工映射导入 ----------------
+
+/** 一列在导入后扮演什么。后端按 `role` 分支解析，前端按同一套渲染。 */
+export type CsvRole =
+  | { role: "ignore" }
+  | { role: "deck" }
+  | { role: "type" }
+  | { role: "tags" }
+  | { role: "field"; name: string };
+
+export interface CsvSnippet {
+  path: string;
+  fileName: string;
+  bytes: number;
+  /** 嗅探出来的分隔符：`,` / `;` / `\t` / `|` */
+  delimiter: string;
+  hasHeader: boolean;
+  columns: string[];
+  /** 数据行数（不含表头、不含全空行） */
+  totalRows: number;
+  skippedRows: number;
+  /** 前 20 行，已按列宽补齐 */
+  sample: string[][];
+  /** 与 `columns` 一一对应的初始猜测 */
+  guess: CsvRole[];
+}
+
+export interface CsvMapping {
+  delimiter: string;
+  hasHeader: boolean;
+  columns: CsvRole[];
+  defaultDeck: string | null;
+  defaultNotetype: string | null;
+}

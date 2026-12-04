@@ -91,6 +91,12 @@ impl Source {
         }
     }
 
+    /// 三张表只读看一眼。给「造源」的模块自测用，合并逻辑不该绕过 `Merger`。
+    #[cfg(test)]
+    pub(crate) fn parts(&self) -> (&[Value], &[Value], &[Value]) {
+        (&self.decks, &self.notetypes, &self.cards)
+    }
+
     /// 读文件 + 解析 + 结构层面的硬校验。这一步不碰库。
     pub fn read(path: &Path) -> Result<Self, String> {
         let meta =
@@ -217,16 +223,28 @@ pub struct Report {
 }
 
 /// 导入选项。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Options {
     /// 重复的卡片也照样导入（用户明确要「保留两份」时的行为）
     pub keep_duplicates: bool,
     /// 题型字段对不上时，宁可另建一个题型也不复用同名的。
     ///
     /// 本程序自己的 JSON 导出里，同名同类型题型的字段一定一致，复用是对的；
-    /// 但 `.apkg` 来自外部，Anki 的「填空」和本机的「填空」完全可能字段不同，
-    /// 复用会让所有内容落在不存在的字段上、整张卡变空白。
+    /// 但 `.apkg` / CSV 来自外部，对方的「填空」和本机的「填空」完全可能字段
+    /// 不同，复用会让所有内容落在不存在的字段上、整张卡变空白。
     pub strict_notetype: bool,
+    /// 严格模式下另建题型时加的后缀，让人一眼看出「这份内容来自哪」。
+    pub alias_suffix: &'static str,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            keep_duplicates: false,
+            strict_notetype: false,
+            alias_suffix: "（Anki）",
+        }
+    }
 }
 
 // ------------------------------------------------------------
@@ -686,7 +704,7 @@ impl<'a> Merger<'a> {
             } else {
                 // 严格模式（`.apkg`）：名字撞了但字段对不上 → 另建一个，
                 // 别把整份内容灌到不存在的字段里变成空白卡
-                create_name = format!("{name}（Anki）");
+                create_name = format!("{name}{}", self.opt.alias_suffix);
                 if let Some((alt_id, alt_names)) = self.query_notetype(&create_name, &ty)? {
                     if lost_fields(&ext_names, &alt_names).is_empty() {
                         reuse = Some(alt_id);
@@ -942,6 +960,18 @@ pub fn apply_with_media(
 
 /// 列出 `<dir>/导出/` 下可导入的文件（本程序导出的 JSON、Anki 牌组 `.apkg`），给界面选。
 pub fn list_exports(dir: &Path) -> Vec<crate::portable::PackEntry> {
+    list_files(dir, &["json", "apkg"])
+}
+
+/// `导出/` 目录里的表格文件，给「导入 CSV」向导当快捷来源。
+///
+/// 场景很实在：用户刚在「数据与备份」里导出一份 CSV，改完想导回来，
+/// 犯不着再走系统文件框去翻目录。
+pub fn list_csv_files(dir: &Path) -> Vec<crate::portable::PackEntry> {
+    list_files(dir, &["csv", "txt", "tsv"])
+}
+
+fn list_files(dir: &Path, exts: &[&str]) -> Vec<crate::portable::PackEntry> {
     let out_dir = dir.join("导出");
     let Ok(rd) = fs::read_dir(&out_dir) else {
         return Vec::new();
@@ -955,7 +985,8 @@ pub fn list_exports(dir: &Path) -> Vec<crate::portable::PackEntry> {
         let Some(ext) = path.extension().and_then(|x| x.to_str()) else {
             continue;
         };
-        if !matches!(ext.to_ascii_lowercase().as_str(), "json" | "apkg") {
+        let ext = ext.to_ascii_lowercase();
+        if !exts.contains(&ext.as_str()) {
             continue;
         }
         let meta = match e.metadata() {
@@ -1135,7 +1166,7 @@ mod tests {
 
         let keep = Options {
             keep_duplicates: true,
-            strict_notetype: false,
+            ..Default::default()
         };
         let tx = conn.unchecked_transaction().unwrap();
         let out = apply(&tx, &src, keep).unwrap();

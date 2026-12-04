@@ -5,6 +5,7 @@ mod baidu;
 mod commands;
 mod consolidate;
 mod content;
+mod csv_import;
 mod db;
 mod guard;
 mod importer;
@@ -42,6 +43,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // 先把数据目录钉死，再开库：之后所有命令、媒体、云同步都读同一份结果
             let dir = paths::init(app)?;
@@ -92,6 +94,10 @@ pub fn run() {
             commands::import_merge,
             commands::inspect_apkg,
             commands::import_apkg,
+            commands::csv_snippet,
+            commands::list_csv_files,
+            commands::csv_plan,
+            commands::import_csv,
             commands::export_tiku_pack,
             commands::list_tiku_packs,
             commands::inspect_tiku_pack,

@@ -775,6 +775,12 @@ pub fn list_export_files(dir: String) -> Vec<crate::portable::PackEntry> {
     crate::importer::list_exports(std::path::Path::new(&dir))
 }
 
+/// `<dir>/导出/` 下已有的表格文件，导入 CSV 时当快捷来源选。
+#[tauri::command]
+pub fn list_csv_files(dir: String) -> Vec<crate::portable::PackEntry> {
+    crate::importer::list_csv_files(std::path::Path::new(&dir))
+}
+
 /// 预检：只算「会新建多少、哪些重复」，不写库。确认框的数字全从这里来。
 #[tauri::command]
 pub fn inspect_import(
@@ -787,7 +793,7 @@ pub fn inspect_import(
     crate::importer::inspect(
         &conn,
         &source,
-        crate::importer::Options { keep_duplicates, strict_notetype: false },
+        crate::importer::Options { keep_duplicates, strict_notetype: false, alias_suffix: "（Anki）" },
     )
 }
 
@@ -803,7 +809,7 @@ pub fn import_merge(
         return Err("数据库正在只读保护中，不能导入。请先在备份面板恢复一份完好的库".to_string());
     }
     let source = crate::importer::Source::read(std::path::Path::new(&path))?;
-    let opt = crate::importer::Options { keep_duplicates, strict_notetype: false };
+    let opt = crate::importer::Options { keep_duplicates, strict_notetype: false, alias_suffix: "（Anki）" };
 
     // 先预检一遍：致命问题（结构版本太新、文件不完整）在开事务之前就拦住，
     // 免得事务里写了一半才发现要回滚
@@ -831,7 +837,7 @@ pub fn inspect_apkg(
     crate::anki::inspect(
         &conn,
         std::path::Path::new(&path),
-        crate::importer::Options { keep_duplicates, strict_notetype: false },
+        crate::importer::Options { keep_duplicates, strict_notetype: false, alias_suffix: "（Anki）" },
         &crate::media::media_dir(),
     )
 }
@@ -850,9 +856,55 @@ pub fn import_apkg(
     crate::anki::import(
         &conn,
         std::path::Path::new(&path),
-        crate::importer::Options { keep_duplicates, strict_notetype: false },
+        crate::importer::Options { keep_duplicates, strict_notetype: false, alias_suffix: "（Anki）" },
         &crate::media::media_dir(),
     )
+}
+
+// ---------------- CSV 手工映射导入 ----------------
+//
+// 三步：读列名 → 用户逐列指定角色 → 预检/执行。文件路径由前端用系统文件框
+// 拿到（`tauri-plugin-dialog`），后端只认路径，不猜用户想导哪个文件。
+
+/// 读文件头：列名、前 20 行、自动猜的映射。不碰库。
+#[tauri::command]
+pub fn csv_snippet(
+    path: String,
+    delimiter: Option<String>,
+    has_header: Option<bool>,
+) -> Result<crate::csv_import::Snippet, String> {
+    crate::csv_import::snippet(
+        std::path::Path::new(&path),
+        delimiter.as_deref(),
+        has_header,
+    )
+}
+
+/// 按映射预检：算清会新建几个卡组、多少新卡、多少重复。不写库。
+#[tauri::command]
+pub fn csv_plan(
+    db: State<Db>,
+    path: String,
+    mapping: crate::csv_import::Mapping,
+    keep_duplicates: bool,
+) -> Result<crate::importer::Outcome, String> {
+    let conn = lock(&db)?;
+    crate::csv_import::plan(&conn, std::path::Path::new(&path), &mapping, keep_duplicates)
+}
+
+/// 按映射导入。整批一个事务。
+#[tauri::command]
+pub fn import_csv(
+    db: State<Db>,
+    path: String,
+    mapping: crate::csv_import::Mapping,
+    keep_duplicates: bool,
+) -> Result<crate::importer::Outcome, String> {
+    let conn = lock(&db)?;
+    if db.1.lock().map(|s| s.read_only).unwrap_or(false) {
+        return Err("数据库正在只读保护中，不能导入。请先在备份面板恢复一份完好的库".to_string());
+    }
+    crate::csv_import::import(&conn, std::path::Path::new(&path), &mapping, keep_duplicates)
 }
 
 // ---------------- 云同步（WebDAV） ----------------
