@@ -86,6 +86,7 @@ export function ReviewScreen({
    */
   const [lastGrade, setLastGrade] = useState<{
     cardId: string;
+    ord: number;
     gid: number;
     idx: number;
     rating: Rating;
@@ -194,10 +195,17 @@ export function ReviewScreen({
       setBusy(true);
       const duration = Date.now() - shownAt.current;
       try {
-        await api.gradeReview(card.card_id, card.cloze_gid, rating, duration);
+        await api.gradeReview(
+          card.card_id,
+          card.cloze_gid,
+          rating,
+          duration,
+          card.template_ord,
+        );
         // 记下现场，供 Ctrl+Z 撤销（单槽：只撤最近一次）
         setLastGrade({
           cardId: card.card_id,
+          ord: card.template_ord,
           gid: card.cloze_gid,
           idx: idxRef.current,
           rating,
@@ -222,7 +230,7 @@ export function ReviewScreen({
     if (!lastGrade || busy) return;
     setBusy(true);
     try {
-      const out = await api.undoGrade(lastGrade.cardId, lastGrade.gid);
+      const out = await api.undoGrade(lastGrade.cardId, lastGrade.gid, lastGrade.ord);
       if (!out) {
         setLastGrade(null);
         setError("没有可撤销的评分记录（可能已被撤销过）");

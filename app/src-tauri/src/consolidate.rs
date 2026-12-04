@@ -68,6 +68,7 @@ pub fn build_queue(
          JOIN notetype n ON n.id = c.notetype_id
          WHERE r.deleted = 0 AND c.deleted = 0
            AND c.deck_id {SUBTREE}
+           AND r.suspended = 0
            AND r.wrong_count > 0
          ORDER BY r.wrong_count DESC, r.last_wrong_at DESC, c.sort_key, r.cloze_gid"
     ))?;
@@ -90,22 +91,24 @@ pub fn build_queue(
 pub fn apply_result(
     conn: &Connection,
     card_id: &str,
+    template_ord: i64,
     gid: i64,
     correct: bool,
 ) -> rusqlite::Result<i64> {
     let delta = i64::from(correct);
     let now = now_ms();
     let n = conn.execute(
-        "UPDATE review SET wrong_count = MAX(wrong_count - ?3, 0), updated_at = ?4
-         WHERE card_id = ?1 AND cloze_gid = ?2 AND deleted = 0",
-        params![card_id, gid, delta, now],
+        "UPDATE review SET wrong_count = MAX(wrong_count - ?4, 0), updated_at = ?5
+         WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3 AND deleted = 0",
+        params![card_id, template_ord, gid, delta, now],
     )?;
     if n == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     conn.query_row(
-        "SELECT wrong_count FROM review WHERE card_id = ?1 AND cloze_gid = ?2",
-        params![card_id, gid],
+        "SELECT wrong_count FROM review
+         WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3",
+        params![card_id, template_ord, gid],
         |r| r.get(0),
     )
 }
@@ -206,7 +209,7 @@ mod tests {
         let cid = seed_card(&conn, &deck.id, "题");
 
         // 先正常评一次「重来」，让它有真实调度数据
-        grade(&conn, &cid, -1, Rating::Again, 100).unwrap();
+        grade(&conn, &cid, 0, -1, Rating::Again, 100).unwrap();
         set_wrong(&conn, &cid, 2);
         let before: (f64, f64, i64, String, i64) = conn
             .query_row(
@@ -217,7 +220,7 @@ mod tests {
             )
             .unwrap();
 
-        let left = apply_result(&conn, &cid, -1, true).unwrap();
+        let left = apply_result(&conn, &cid, 0, -1, true).unwrap();
         assert_eq!(left, 1, "答对减一");
 
         let after: (f64, f64, i64, String, i64) = conn
@@ -247,10 +250,10 @@ mod tests {
         let cid = seed_card(&conn, &deck.id, "题");
         set_wrong(&conn, &cid, 2);
 
-        assert_eq!(apply_result(&conn, &cid, -1, false).unwrap(), 2, "答错不增加");
-        assert_eq!(apply_result(&conn, &cid, -1, true).unwrap(), 1);
-        assert_eq!(apply_result(&conn, &cid, -1, true).unwrap(), 0);
-        assert_eq!(apply_result(&conn, &cid, -1, true).unwrap(), 0, "不会减成负数");
+        assert_eq!(apply_result(&conn, &cid, 0, -1, false).unwrap(), 2, "答错不增加");
+        assert_eq!(apply_result(&conn, &cid, 0, -1, true).unwrap(), 1);
+        assert_eq!(apply_result(&conn, &cid, 0, -1, true).unwrap(), 0);
+        assert_eq!(apply_result(&conn, &cid, 0, -1, true).unwrap(), 0, "不会减成负数");
         assert!(
             build_queue(&conn, Some(&deck.id)).unwrap().is_empty(),
             "消干净后不再出现在巩固队列"
@@ -320,10 +323,10 @@ mod tests {
         assert_eq!(normal.len(), 1);
 
         // 巩固消到 0 也不影响 new 队列
-        apply_result(&conn, &cid, -1, true).unwrap();
-        apply_result(&conn, &cid, -1, true).unwrap();
-        apply_result(&conn, &cid, -1, true).unwrap();
-        apply_result(&conn, &cid, -1, true).unwrap();
+        apply_result(&conn, &cid, 0, -1, true).unwrap();
+        apply_result(&conn, &cid, 0, -1, true).unwrap();
+        apply_result(&conn, &cid, 0, -1, true).unwrap();
+        apply_result(&conn, &cid, 0, -1, true).unwrap();
         assert_eq!(
             normal_queue(&conn, Some(&deck.id), QueueMode::New).unwrap().len(),
             1

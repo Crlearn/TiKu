@@ -26,6 +26,8 @@ export interface CardSummary {
   updated_at: number;
   due: number | null;
   state: string | null;
+  /** 该卡所有复习单元都暂停了：不进队列，到期日保留 */
+  suspended: boolean;
 }
 
 export interface NotetypeInfo {
@@ -96,6 +98,8 @@ export interface BlankUnit {
 export interface QueueItem {
   card_id: string;
   deck_id: string;
+  /** 该单元的模板序号：同一张笔记多模板时会各出一条，评分必须带回去 */
+  template_ord: number;
   cloze_gid: number;
   notetype_name: string;
   notetype_type: string;
@@ -137,6 +141,8 @@ export interface GradeOutcome {
 /** 撤销一次评分的结果：界面据此把进度与计数退回评分前 */
 export interface UndoOutcome {
   card_id: string;
+  /** 被撤销的单元属于第几个模板 */
+  template_ord: number;
   cloze_gid: number;
   /** 被撤销的那次评分（again / hard / good） */
   rating: string;

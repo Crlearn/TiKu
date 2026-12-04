@@ -486,6 +486,9 @@ impl Pack {
         let multi_card_notes = card_count.values().filter(|n| **n > 1).count();
         let suspended_only = suspended.values().filter(|live| !**live).count();
         let mut without_cards = 0usize;
+        // 模板数 > 1 的笔记：导入后会变成多张卡，报告里要说一声，
+        // 否则用户会以为「导入的卡比预览里的多」。
+        let mut multi_template_notes = 0usize;
 
         // ---- 笔记 ----
         let mut cards: Vec<Value> = Vec::new();
@@ -535,6 +538,9 @@ impl Pack {
                         }
                     }
                     fields.insert(name.clone(), converted.doc);
+                }
+                if model.templates.len() > 1 {
+                    multi_template_notes += 1;
                 }
 
                 let deck_ext = deck_by_id
@@ -598,6 +604,7 @@ impl Pack {
             source,
             missing_images,
             multi_card_notes,
+            multi_template_notes,
             suspended_only,
             without_cards,
             field_mismatch,
@@ -612,6 +619,8 @@ struct Lowered {
     missing_images: Vec<String>,
     /// Anki 里一张笔记对应多张卡（正反向 / 多模板）
     multi_card_notes: usize,
+    /// 模板数 > 1 的笔记：导入后会生成多张卡
+    multi_template_notes: usize,
     /// 所有卡都处于暂停状态（queue = -1）的笔记
     suspended_only: usize,
     without_cards: usize,
@@ -623,7 +632,8 @@ struct Model {
     name: String,
     cloze: bool,
     fields: Vec<String>,
-    /// (模板名, 正面, 背面)。只用 `ord = 0` 的模板，其余模板记入报告。
+    /// (模板名, 正面, 背面)。每个 Anki 模板对应一个，数组下标就是 `template_ord`
+    /// —— 正反向卡会在导入后生成两张独立的卡，复习进度互不影响。
     templates: Vec<(String, String, String)>,
 }
 
@@ -669,60 +679,7 @@ impl Model {
             })
             .unwrap_or_default();
         tmpls.sort_by_key(|(ord, _)| *ord);
-        let tpl = tmpls.first().map(|(_, t)| t.clone());
-
-        let templates = if cloze {
-            // 填空题只能有一个正反面：`{{cloze:字段}}` 交给本程序的渲染器逐组遮
-            let f = fields[0].clone();
-            let name = tpl
-                .as_ref()
-                .and_then(|t| t.get("name"))
-                .and_then(|n| n.as_str())
-                .unwrap_or("Cloze")
-                .to_string();
-            vec![(name, format!("{{{{cloze:{f}}}}}"), format!("{{{{cloze:{f}}}}}"))]
-        } else {
-            let qfmt = tpl
-                .as_ref()
-                .and_then(|t| t.get("qfmt"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
-            let afmt = tpl
-                .as_ref()
-                .and_then(|t| t.get("afmt"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
-            let front = pick_fields(qfmt, &fields, &[]);
-            let front = if front.is_empty() {
-                fields[..fields.len().saturating_sub(1).max(1)].to_vec()
-            } else {
-                front
-            };
-            let back = pick_fields(afmt, &fields, &front);
-            let back = if back.is_empty() {
-                fields
-                    .iter()
-                    .filter(|f| !front.iter().any(|x| x == *f))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            } else {
-                back
-            };
-            let join = |list: &[String]| -> String {
-                list.iter()
-                    .map(|f| format!("{{{{{f}}}}}"))
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            };
-            let name = tpl
-                .as_ref()
-                .and_then(|t| t.get("name"))
-                .and_then(|n| n.as_str())
-                .unwrap_or("Card 1")
-                .to_string();
-            let back = if back.is_empty() { fields.clone() } else { back };
-            vec![(name, join(&front), join(&back))]
-        };
+        let templates = derive_templates(cloze, &fields, &tmpls);
 
         Model {
             name,
@@ -731,6 +688,78 @@ impl Model {
             templates,
         }
     }
+}
+
+/// 把 Anki 的模板数组降维成本程序能渲染的 (名字, 正面, 背面)。
+///
+/// 每个模板都要保留：Anki 的「正反向」就是两个模板，丢掉第二个等于凭空少一半卡。
+/// 填空题例外——本程序用 `{{cloze:字段}}` 自己逐组遮揭，多模板没有意义。
+fn derive_templates(
+    cloze: bool,
+    fields: &[String],
+    tmpls: &[(i64, Value)],
+) -> Vec<(String, String, String)> {
+    if cloze {
+        // 填空题只能有一个正反面：`{{cloze:字段}}` 交给本程序的渲染器逐组遮
+        let f = fields[0].clone();
+        let name = tmpls
+            .first()
+            .and_then(|(_, t)| t.get("name"))
+            .and_then(|n| n.as_str())
+            .unwrap_or("Cloze")
+            .to_string();
+        return vec![(
+            name,
+            format!("{{{{cloze:{f}}}}}"),
+            format!("{{{{cloze:{f}}}}}"),
+        )];
+    }
+
+    let join = |list: &[String]| -> String {
+        list.iter()
+            .map(|f| format!("{{{{{f}}}}}"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for (_, t) in tmpls {
+        let qfmt = t.get("qfmt").and_then(|x| x.as_str()).unwrap_or("");
+        let afmt = t.get("afmt").and_then(|x| x.as_str()).unwrap_or("");
+        let front = pick_fields(qfmt, fields, &[]);
+        let front = if front.is_empty() {
+            fields[..fields.len().saturating_sub(1).max(1)].to_vec()
+        } else {
+            front
+        };
+        let back = pick_fields(afmt, fields, &front);
+        let back = if back.is_empty() {
+            fields
+                .iter()
+                .filter(|f| !front.iter().any(|x| x == *f))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            back
+        };
+        let back = if back.is_empty() {
+            fields.to_vec()
+        } else {
+            back
+        };
+        let name = t
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("Card 1")
+            .to_string();
+        out.push((name, join(&front), join(&back)));
+    }
+
+    // 一个模板都解析不出来：至少给一张卡，别让笔记导入后凭空消失
+    if out.is_empty() {
+        out.push(("Card 1".into(), join(fields), join(fields)));
+    }
+    out
 }
 
 /// 模板里引用了哪些字段（按字段顺序，去重）。跳过 `FrontSide` / `Tags` 这类
@@ -913,10 +942,16 @@ fn decorate(out: &mut Outcome, low: &Lowered, store: &MediaStore) {
     plan.media_unsupported = store.unsupported.len();
 
     let mut notes: Vec<String> = Vec::new();
-    if low.multi_card_notes > 0 {
+    if low.multi_template_notes > 0 {
         notes.push(format!(
-            "{} 张笔记在 Anki 里有多张卡片（正反向 / 多模板），本程序每张笔记只生成一张卡，取第一个模板",
-            low.multi_card_notes
+            "{} 张笔记有多个模板（正反向等），已按模板各生成一张卡，复习进度彼此独立",
+            low.multi_template_notes
+        ));
+    }
+    if low.multi_card_notes > low.multi_template_notes {
+        notes.push(format!(
+            "{} 张笔记在 Anki 里的卡片数多于模板数（同一模板出多张卡），只按模板生成",
+            low.multi_card_notes - low.multi_template_notes
         ));
     }
     if low.suspended_only > 0 {
@@ -1182,7 +1217,12 @@ mod tests {
         assert_eq!(out.plan.media_total, 1);
         assert_eq!(out.plan.media_new, 1);
         assert_eq!(out.plan.media_reused, 0);
-        assert!(out.plan.notes.iter().any(|n| n.contains("多张卡片")), "{:?}", out.plan.notes);
+        // 包里 1 个模板却挂了 2 张卡——Anki 里不该出现，但真遇到要兜住并说明
+        assert!(
+            out.plan.notes.iter().any(|n| n.contains("多于模板数")),
+            "{:?}",
+            out.plan.notes
+        );
         // 预检不能写库、不能写媒体
         assert_eq!(count(&conn, "SELECT count(*) FROM card"), 0);
         assert!(media_files(&media).is_empty());
@@ -1241,6 +1281,102 @@ mod tests {
         assert_eq!(again.plan.media_new, 0, "同一张图不该落第二份");
         assert_eq!(again.report.media_reused, 1);
         assert_eq!(media_files(&media).len(), before);
+
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 正反向卡：一个模型两个模板，导入后应该是两张卡、两条复习单元，
+    /// 正反面各自按自己的模板渲染。这是 P1-8 之前做不到的事。
+    #[test]
+    fn two_templates_become_two_cards() {
+        let dir = temp_dir("apkg-two-tpl");
+        let db = dir.join("collection.anki2");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE col (id integer primary key, models text, decks text);
+                 CREATE TABLE notes (id integer primary key, mid integer, tags text, flds text);
+                 CREATE TABLE cards (id integer primary key, nid integer, did integer,
+                                     ord integer, queue integer);",
+            )
+            .unwrap();
+            let models = json!({
+                "200": {
+                    "id": 200,
+                    "name": "双向",
+                    "type": 0,
+                    "flds": [
+                        { "name": "Front", "ord": 0 },
+                        { "name": "Back", "ord": 1 }
+                    ],
+                    "tmpls": [
+                        { "name": "正面", "ord": 0, "qfmt": "{{Front}}", "afmt": "{{Back}}" },
+                        { "name": "反面", "ord": 1, "qfmt": "{{Back}}", "afmt": "{{Front}}" }
+                    ]
+                }
+            });
+            conn.execute(
+                "INSERT INTO col (id, models, decks) VALUES (1, ?1, '{}')",
+                rusqlite::params![models.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notes (id, mid, tags, flds) VALUES (2001, 200, '', '问\u{1f}答')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cards (id, nid, did, ord, queue) VALUES
+                 (1, 2001, 1, 0, 0),
+                 (2, 2001, 1, 1, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let mut files = vec![("collection.anki2".to_string(), fs::read(&db).unwrap())];
+        files.push(("media".to_string(), b"{}".to_vec()));
+        let pack = dir.join("two.apkg");
+        write_zip(&pack, &files);
+
+        let data = dir.join("data");
+        let media = data.join("media");
+        let db = Db::open(&data.join("tiku.db")).unwrap();
+        let conn = db.0.lock().unwrap();
+
+        let out = import(&conn, &pack, Options::default(), &media).unwrap();
+        assert_eq!(out.report.cards_added, 1, "一张笔记");
+        assert!(
+            out.plan.notes.iter().any(|n| n.contains("按模板各生成一张卡")),
+            "{:?}",
+            out.plan.notes
+        );
+
+        let card_id: String = conn
+            .query_row("SELECT id FROM card LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let ords: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT template_ord FROM review WHERE card_id = ?1 ORDER BY template_ord")
+                .unwrap();
+            stmt.query_map(rusqlite::params![card_id], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(ords, vec![0, 1], "两个模板各一条复习单元");
+
+        // 队列里出两次，正反面确实不同
+        let queue = crate::review::build_queue(
+            &conn,
+            None,
+            crate::review::QueueMode::New,
+        )
+        .unwrap();
+        assert_eq!(queue.len(), 2);
+        let fwd = queue.iter().find(|q| q.template_ord == 0).unwrap();
+        let rev = queue.iter().find(|q| q.template_ord == 1).unwrap();
+        assert_ne!(fwd.front, rev.front, "正反向的正面不能一样");
 
         drop(conn);
         let _ = fs::remove_dir_all(dir);

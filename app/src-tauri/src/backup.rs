@@ -627,6 +627,7 @@ pub fn export_preview(opt: &ExportOptions) -> ExportPreview {
         due: None,
         state: None,
         config: json!({}),
+        suspended: false,
     };
 
     let mut full = opt.clone();

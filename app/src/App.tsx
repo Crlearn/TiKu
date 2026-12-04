@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Copy, Eye, FolderPlus, Gauge, Hash, Pencil, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { CirclePause, CirclePlay, Copy, Eye, FolderPlus, Gauge, Hash, Pencil, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { api } from "./api";
 import type {
   CardSummary,
@@ -682,6 +682,23 @@ export default function App() {
         icon: <Play size={14} strokeWidth={1.9} />,
         onSelect: () => setSession({ mode: "mixed", cardId: card.id, stage: "review" }),
       },
+      {
+        label: card.suspended ? "取消暂停" : "暂停",
+        icon: card.suspended ? (
+          <CirclePlay size={14} strokeWidth={1.7} />
+        ) : (
+          <CirclePause size={14} strokeWidth={1.7} />
+        ),
+        onSelect: async () => {
+          try {
+            await api.setCardsSuspended([card.id], !card.suspended);
+            await Promise.all([refreshList(), refreshMeta()]);
+            setHint(card.suspended ? "已取消暂停，按原到期日回归" : "已暂停，不再进复习队列");
+          } catch (e) {
+            setError(String(e));
+          }
+        },
+      },
       { label: "", separator: true, onSelect: () => {} },
       {
         label: "编辑",
@@ -831,9 +848,31 @@ export default function App() {
     }
   }
 
-  function batchAction(action: "move" | "tag" | "delete") {
+  function batchAction(action: "move" | "tag" | "delete" | "suspend") {
     const ids = [...picked];
     if (ids.length === 0) return;
+
+    if (action === "suspend") {
+      // 一个按钮两用：选中的卡全都暂停了，这一下就是恢复；否则统一暂停。
+      // 混选（一半暂停一半没暂停）按「暂停」处理，符合「先都停下来」的直觉。
+      const chosen = visibleCards.filter((c) => picked.has(c.id));
+      const allPaused = chosen.length > 0 && chosen.every((c) => c.suspended);
+      void (async () => {
+        try {
+          const n = await api.setCardsSuspended(ids, !allPaused);
+          clearPicked();
+          await Promise.all([refreshList(), refreshMeta()]);
+          setHint(
+            allPaused
+              ? `${ids.length} 张已恢复，按原到期日回归（${n} 个复习单元）`
+              : `${ids.length} 张已暂停，不再进复习队列（${n} 个复习单元）`,
+          );
+        } catch (e) {
+          setError(String(e));
+        }
+      })();
+      return;
+    }
 
     if (action === "move") {
       setDeckPickerOpen(true);

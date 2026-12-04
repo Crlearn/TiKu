@@ -1,4 +1,4 @@
-import { Check, Clock, Dices, FolderInput, LayoutGrid, Layers, List, Menu, Play, Search, Tag, Trash2, X } from "lucide-react";
+import { Check, CirclePause, CirclePlay, Clock, Dices, FolderInput, LayoutGrid, Layers, List, Menu, Play, Search, Tag, Trash2, X } from "lucide-react";
 import {
   useMemo,
   useRef,
@@ -57,8 +57,8 @@ interface Props {
   /** 点卡片时按下 Ctrl/Cmd 或 Shift：交给上层决定怎么改选择集 */
   onToggleSelect?: (card: CardSummary, shift: boolean) => void;
   onClearSelection?: () => void;
-  /** 底部操作条的三个动作 */
-  onBatchAction?: (action: "move" | "tag" | "delete") => void;
+  /** 底部操作条的四个动作 */
+  onBatchAction?: (action: "move" | "tag" | "suspend" | "delete") => void;
   /** 搜索命中高亮用的 token（由后端按 jieba 切好） */
   tokens?: string[];
   /** 主查询无结果，后端已放宽为单字匹配 */
@@ -205,6 +205,9 @@ export function CardList({
 }: Props) {
   const searchMode = query.trim().length > 0;
   const picking = (selected?.size ?? 0) > 0;
+  /** 选中的卡是否全都已暂停：决定批量条上那颗按钮是「暂停」还是「取消暂停」 */
+  const allPickedSuspended =
+    picking && cards.every((c) => !selected?.has(c.id) || c.suspended);
   /** 输入框聚焦且还没输入时展示历史 */
   const [histOpen, setHistOpen] = useState(false);
   const [quizOpen, setQuizOpen] = useState(false);
@@ -808,6 +811,15 @@ export function CardList({
                       {stateLabel[c.state] ?? c.state}
                     </span>
                   )}
+                  {c.suspended && (
+                    <span
+                      title="已暂停：不进复习队列，到期日保留"
+                      className="flex shrink-0 items-center gap-0.5 rounded bg-[#efe9df] px-1.5 py-0.5 text-[11px] text-[#8a7c66]"
+                    >
+                      <CirclePause size={9} strokeWidth={2} />
+                      已暂停
+                    </span>
+                  )}
                 </div>
 
                 {c.tags.length > 0 && (
@@ -864,6 +876,22 @@ export function CardList({
             >
               <Tag size={12} strokeWidth={1.8} />
               加标签
+            </button>
+            <button
+              onClick={() => onBatchAction?.("suspend")}
+              title={
+                allPickedSuspended
+                  ? "取消暂停，按原到期日回到复习队列"
+                  : "暂停后不再进复习队列，到期日与进度保留"
+              }
+              className="flex items-center gap-1.5 rounded-md border border-line px-2.5 py-1 text-[12px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+            >
+              {allPickedSuspended ? (
+                <CirclePlay size={12} strokeWidth={1.8} />
+              ) : (
+                <CirclePause size={12} strokeWidth={1.8} />
+              )}
+              {allPickedSuspended ? "取消暂停" : "暂停"}
             </button>
             <button
               onClick={() => onBatchAction?.("delete")}

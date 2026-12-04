@@ -125,6 +125,18 @@ pub fn delete_cards(db: State<Db>, ids: Vec<String>) -> Result<usize, String> {
     db::delete_cards(&conn, &ids).map_err(|e| e.to_string())
 }
 
+/// 暂停 / 取消暂停。`suspended = true` 时这些卡不再进复习队列与巩固队列，
+/// 到期日与复习进度原样保留；返回实际改动的复习单元数。
+#[tauri::command]
+pub fn set_cards_suspended(
+    db: State<Db>,
+    ids: Vec<String>,
+    suspended: bool,
+) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::set_cards_suspended(&conn, &ids, suspended).map_err(|e| e.to_string())
+}
+
 /// 回收站：软删的卡组与卡片（跟卡组一起删的卡归到卡组那一行）。
 #[tauri::command]
 pub fn list_trash(db: State<Db>) -> Result<db::TrashItems, String> {
@@ -398,10 +410,17 @@ pub fn quiz_pool_count(db: State<Db>, deck_ids: Option<Vec<String>>) -> Result<i
 pub fn review_preview(
     db: State<Db>,
     card_id: String,
+    template_ord: Option<i64>,
     cloze_gid: Option<i64>,
 ) -> Result<review::GradePreview, String> {
     let conn = lock(&db)?;
-    review::preview(&conn, &card_id, cloze_gid.unwrap_or(-1)).map_err(|e| e.to_string())
+    review::preview(
+        &conn,
+        &card_id,
+        template_ord.unwrap_or(0),
+        cloze_gid.unwrap_or(-1),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// 提交评分。rating: again / hard / good
@@ -409,6 +428,7 @@ pub fn review_preview(
 pub fn grade_review(
     db: State<Db>,
     card_id: String,
+    template_ord: Option<i64>,
     cloze_gid: Option<i64>,
     rating: String,
     duration_ms: Option<i64>,
@@ -418,6 +438,7 @@ pub fn grade_review(
     review::grade(
         &conn,
         &card_id,
+        template_ord.unwrap_or(0),
         cloze_gid.unwrap_or(-1),
         rating,
         duration_ms.unwrap_or(0),
@@ -430,10 +451,16 @@ pub fn grade_review(
 pub fn undo_grade(
     db: State<Db>,
     card_id: String,
+    template_ord: Option<i64>,
     cloze_gid: Option<i64>,
 ) -> Result<Option<review::UndoOutcome>, String> {
     let conn = lock(&db)?;
-    review::undo_last_grade(&conn, &card_id, cloze_gid.unwrap_or(-1))
+    review::undo_last_grade(
+        &conn,
+        &card_id,
+        template_ord.unwrap_or(0),
+        cloze_gid.unwrap_or(-1),
+    )
 }
 
 // ---------------- 错题巩固 ----------------
@@ -453,12 +480,19 @@ pub fn consolidate_queue(
 pub fn consolidate_result(
     db: State<Db>,
     card_id: String,
+    template_ord: Option<i64>,
     cloze_gid: Option<i64>,
     correct: bool,
 ) -> Result<i64, String> {
     let conn = lock(&db)?;
-    consolidate::apply_result(&conn, &card_id, cloze_gid.unwrap_or(-1), correct)
-        .map_err(|e| e.to_string())
+    consolidate::apply_result(
+        &conn,
+        &card_id,
+        template_ord.unwrap_or(0),
+        cloze_gid.unwrap_or(-1),
+        correct,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

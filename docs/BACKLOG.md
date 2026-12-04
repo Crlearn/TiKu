@@ -9,7 +9,7 @@
 `["staticlib", "cdylib", "rlib"]` 改为 `["cdylib", "rlib"]`——`staticlib` 只有 iOS 需要，
 每次构建会产出约 916 MB 的 `app_lib.lib`。将来要做 iOS 时把 `"staticlib"` 加回即可。
 
-**开局 21 项，已完成 5 项（P0-1 / P0-2 / P0-3 / P0-6 / P1-7），P0-4 部分完成（JSON 合并内核 + 事务框架，CSV 字段映射待补），待做 16 项。**
+**开局 21 项，已完成 7 项（P0-1 / P0-2 / P0-3 / P0-5 / P0-6 / P1-7 / P1-8），P0-4 部分完成（JSON 合并内核 + 事务框架，CSV 字段映射待补），待做 14 项。**
 
 | 组 | 项 | 状态 |
 |---|---|---|
@@ -17,10 +17,10 @@
 | P0-2 | `.tiku` 自包含包 | 已完成（2026-12-03，整库替换） |
 | P0-3 | `data_dir` 平台化 + 旧路径迁移 | 已完成（2026-12-03，改为位置文件钉住） |
 | P0-4 | 导入事务框架（CSV / JSON） | 部分完成（JSON 合并已做，CSV 映射待补） |
-| P0-5 | 撤销评分 + 暂停卡片 | 撤销已做，暂停待做 |
+| P0-5 | 撤销评分 + 暂停卡片 | 已完成（撤销 12-02，暂停 12-04） |
 | P0-6 | `.apkg` 导入 | 已完成（2026-12-03） |
 | P1-7 | 模板渲染统一 | 已完成（2026-12-03） |
-| P1-8 | note / card 拆分 + 多模板出多卡 | 待做 |
+| P1-8 | note / card 拆分 + 多模板出多卡 | 已完成（2026-12-04，路子见第 8 节） |
 | P1-9 | 独立标签管理 | 待做 |
 | P1-10 | 日内学习步长 | 待做 |
 | P1-11 | 同步版本语言 | 待做 |
@@ -217,15 +217,29 @@ media/<id>         只带被未删除卡片引用的图片
 - 带媒体的来源（未来 `.apkg`）：媒体按内容 sha256 去重、同名不同内容不覆盖、回滚时清掉已写入的媒体。
 - 报告导出为 txt（目前只在界面上展示）。
 
-### 5. 暂停 / 搁置（撤销评分已于 2026-12-02 完成）
+### 5. 暂停 / 搁置（撤销 12-02、暂停 12-04 均已完成）
 
-现状：撤销评分已落地（`review_log` 存 before 快照、`undo_last_grade` 回写、`Ctrl+Z` 与结束页按钮）。
-剩下的是暂停、手动改到期、重置进度、leech。
+现状：撤销评分已落地（`review_log` 存 before 快照、`undo_last_grade` 回写、`Ctrl+Z` 与结束页按钮）；
+暂停已落地（2026-12-04）。剩下的是手动改到期、重置进度、leech，排 P1。
 
-做法（本期只做前两项，其余排 P1）：
+撤销的做法：
 
-- 撤销：取该卡最后一条 `review_log`，用 `*_before` 回写 `review`，日志标 `deleted=1`（保留痕迹），复习页出「撤销上一次」并支持快捷键
-- 暂停：`review` 加 `suspended` 列（v8 迁移，幂等加列），暂停卡不进队列但保留到期日；列表与复习页显示状态角标，可批量暂停
+- 取该卡最后一条 `review_log`，用 `*_before` 回写 `review`，日志标 `deleted=1`（保留痕迹），复习页出「撤销上一次」并支持快捷键
+
+暂停的做法（v10 迁移，只加列不改主键）：
+
+- `review` 加 `suspended INTEGER NOT NULL DEFAULT 0`，幂等加列；**不写 `deleted`**：
+  暂停是可逆状态，不是删除
+- 暂停按卡生效（`set_cards_suspended(ids, flag)` 改该卡全部未删除单元），
+  **只动 `suspended` 与 `updated_at`，`due_date` / `state` / `wrong_count` 一律不碰**，
+  取消暂停就按原到期日回来，不会因为停了两周凭空多排复习
+- 队列侧：`fetch_new` / `fetch_due` / 随机测验加 `r.suspended = 0`；
+  `count_new_available` / `count_review_available` / `count_wrong` / `deck_stats` 同步过滤，
+  免得侧栏数字和队列对不上；巩固队列同样过滤
+- **立即练习刻意不过滤**：暂停挡的是自动排进来的队列，用户右键点名要练这张卡时再挡回去
+  就成了「点了没反应」。评分照常推进调度，暂停标记留着
+- 界面：列表行出「已暂停」角标（`MIN(suspended) = 1` 才算整卡暂停）；右键菜单「暂停 / 取消暂停」；
+  批量条一颗按钮两用——选中的卡全暂停时显示「取消暂停」，否则「暂停」
 
 验收：连评三次后撤销一次，`interval/ease/state/due` 与前一次完全一致；暂停后 `build_queue` 不再出该卡，取消暂停后按原到期日回归。
 
@@ -266,7 +280,7 @@ media/<id>         只带被未删除卡片引用的图片
   所以预览能准确说「新增 1 / 本地已有 1」，同一张图换名字也只落一份。落盘在事务之外，
   失败（含提交失败）按 `created` 清单逐个删掉，不留孤儿图
 - 去重：沿用「卡组名字路径 + 全部字段纯文本」指纹。每张笔记只取 `ord` 最小的那张卡定卡组，
-  其余模板记入报告（等 P1-8 note/card 拆分后再补多卡）
+  模板各自出卡（P1-8 之后已支持，正反向点进来会是两张独立调度的卡）
 - 界面：`list_export_files` 现在同时列 `.apkg`，导入段按扩展名分流到 `inspect_apkg` / `import_apkg`，
   确认框多一行「媒体 N 个：新增 X、本地已有 Y」，结果提示带「图片落盘 X 张 / 复用 Y 张」
 - 坏包分型：先 `quick_check` 再查 `col` 表在不在，然后才读 `models`。顺序反了会把「库损坏」
@@ -279,7 +293,7 @@ media/<id>         只带被未删除卡片引用的图片
 **已知边界（不算遗留 bug，但要知道）**：
 
 - 音频、视频、PDF 不在本程序内容模型里（媒体库只收位图），引用了也只会得到占位/提示
-- 只取第一个模板出卡：Anki 的正反向卡会少一半（P1-8 note/card 拆分后再补）
+- 多模板会按模板出多张卡（P1-8 之后），但同一模板在 Anki 里出多张卡的情况只按一张处理
 - 导入的学习记录不跟过来，所有卡从新卡开始（`revlog` 默认不导，避免污染统计）
 - 目前只能从 `<备份目录>/导出/` 里选文件，没有系统文件选择框；要导手机/下载目录里的包，
   得先拷进去。加文件选择框需要 `tauri-plugin-dialog`，未做
@@ -329,10 +343,9 @@ media/<id>         只带被未删除卡片引用的图片
 实际 `{{cloze:…}}` 的字段不一致时，「点一处揭一处」会和正文的 `{{blank:…}}` 错位。
 现在 `Sides.cloze_field` 直接报模板引用的字段，`map_queue_row` 按它算 `blank_units`。
 
-**给 P1-8 留的接口**：`render_card_sides(fields, templates, ord, gid)` 已经按 `ord`
-选模板、按 `ord` 越界退回第一个；栽完 note/card 之后只要把「这张卡属于第几个模板」
-从行里带出来换成 `ord` 参数即可，不必再改求值器。`pick()` 与模板数组的对应关系也已
-按 ord 建好。
+**给 P1-8 留的接口（已兑现）**：`render_card_sides(fields, templates, ord, gid)` 按 `ord`
+选模板、越界退回第一个。P1-8 落地时只把「这张卡属于第几个模板」从 `review` 行里带出来
+传给 `ord`，求值器本身没改。
 
 验收（已过）：同一张卡在复习正面/背面/导出三处文本一致；条件块、反向块、缺失字段、
 cloze 遮揭、`{{FrontSide}}`、未闭合块各有单测（`template::tests` 21 条）与实机走查。
@@ -341,20 +354,45 @@ cloze 遮揭、`{{FrontSide}}`、未闭合块各有单测（`template::tests` 21
 
 ### 8. note / card 拆分 + 多模板生成多卡
 
-做法（推荐加法式，不动 `card` 语义）：
+**已完成（2026-12-04）。** 走加法式，不动 `card` 语义——真拆（note 表 + card 表）不做：
+FTS 全文索引建在 `card` 上、`review` 外键直接指向 `card.id`、备份/导出/同步全部按 `card` 行拍平，
+真拆等于把这些全部重映射一遍，收益只是表名更"正宗"。
 
-- 新增 `card_unit` 表：`(card_id, template_ord)` 唯一，`review` 挂到 `card_unit` 而不是直接挂 `card`
-- 建卡时按 `notetype.templates` 全量生成 unit，编辑模板增删 unit（保留历史，不硬删）
-- `build_queue` 改成按 unit 出题，正反向 = 同一 note 的两个 ord
-- FTS5 不用重建（内容仍在 `card.fields`），这是选加法方案的主要原因
+**与原计划的一处偏离：没有新建 `card_unit` 表，而是把 `template_ord` 直接放进 `review`。**
+`review` 的一行本来就是「一个可独立调度的单元」，主键从 `(card_id, cloze_gid)` 扩成
+`(card_id, template_ord, cloze_gid)` 就够了。独立 `card_unit` 表只会让每次读写多一层 JOIN，
+而「这张笔记有哪些单元」本来就能从 `review` 行（含软删）反推，没有额外信息可存。
 
-验收：一张笔记两个模板 → 复习队列出两次、评分互不影响；删模板不丢已有调度。
+落地内容：
 
-前置（P1-7 已就位）：`template::render_card_sides(fields, templates, ord, gid)` 与
-`template::pick` 都按 ord 取模板；这里只需要把 ord 落到数据里（`card_unit` 或
-`review.template_ord`），求值层不用再动。
+- **迁移 v9**：`review` 主键改三元（SQLite 改不了主键，重建表 + 拷数据 + 重建三条索引），
+  `review_log` 加 `template_ord` 列。迁移跑完自己跑一次 `pragma_foreign_key_check('review')`，
+  不干净就报错走回退。基线 `docs/schema-v1.sql` 同步改，新库直接建新结构
+- **单元生成**：`db::template_ords` 读 `notetype.templates` 的长度，按「模板 × gid」的笛卡尔积
+  建 `review` 行；`sync_review_units` 编辑后按同样的笛卡尔积对齐（多的软删、少的补行），
+  所以改模板不会丢已有调度，改回来还能复活
+- **渲染**：`QUEUE_COLUMNS` 末尾加 `r.template_ord`，`map_queue_row` 从行里读了传给
+  `render_card_sides`，删掉原先硬编码的 `0`
+- **精确到单元**：`preview` / `grade` / `undo_last_grade` / `consolidate::apply_result` 全部加
+  `template_ord` 参数，SQL 带 `AND template_ord = ?`。命令层参数是 `Option<i64>`，缺省 0，
+  旧前端调用不会炸
+- **`.apkg` 放开多模板**：`Model::from_json` 改成每个 template 都映射一份，正反向卡导入后
+  真的变成两张卡；报告文案从「只取第一个模板」改成「已按模板各生成一张卡」（同一模板出多张
+  这种异常数据另有一条提示）
+- **导出不用改**：`export_json` 按 `PRAGMA table_info` 走，`review.template_ord` 自动带出；
+  `.tiku` 是整库快照同理。CSV 是给人看的表、多模板不改变卡片内容，刻意不拆行（否则宽表
+  会把同一份字段重复两遍）
 
-工时：3~5 天（含 v8 迁移与全量测试）。
+验收（已过）：一张笔记两个模板 → 队列出两次、正反面各自渲染、评一个另一个仍是新卡、
+撤销只撤自己那个。单测 `review::tests::one_note_two_templates_makes_two_units`、
+`undo_only_touches_its_own_template`、`db::tests::migration_v9_rebuilds_review_keeping_scheduling`、
+`anki::tests::two_templates_become_two_cards`；真库副本迁移 `migrate_real_db_copy`
+（v8 88 卡 127 单元 → v9 同数同值）；实机 `_verify/cdp-template-ord.cjs` 全过。
+
+已知边界：多模板 + 填空的组合共用同一份 gid 列表（Anki 本身不允许填空多模板，够用）；
+模板删除后单元只软删不硬删，长期会攒下 `deleted=1` 的行。
+
+工时：约 1 天（原估 3~5 天，省在没建新表、没动 FTS）。
 
 ### 9. 独立标签管理
 
@@ -376,7 +414,7 @@ cloze 遮揭、`{{FrontSide}}`、未闭合块各有单测（`template::tests` 21
 
 ### 12. 按卡合并同步
 
-做法：以 `card` / `card_unit` / `review` / `review_log` 为合并粒度，删除走墓碑（`deleted=1` + `updated_at`），冲突按第 11 项的序比较取较新并留一份 loser 快照供排查；云端存 `.tiku` 包，拉取后按卡合并而不是整库覆盖。
+做法：以 `card` / `review` / `review_log` 为合并粒度，删除走墓碑（`deleted=1` + `updated_at`），冲突按第 11 项的序比较取较新并留一份 loser 快照供排查；云端存 `.tiku` 包，拉取后按卡合并而不是整库覆盖。
 
 工时：7~9 天。
 

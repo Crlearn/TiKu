@@ -93,6 +93,7 @@ CREATE INDEX idx_card_updated   ON card(updated_at) WHERE deleted = 0;
 -- ------------------------------------------------------------
 CREATE TABLE review (
     card_id      TEXT NOT NULL REFERENCES card(id) ON DELETE CASCADE,
+    template_ord INTEGER NOT NULL DEFAULT 0,   -- 第几个模板（一张笔记多模板出多张卡）
     cloze_gid    INTEGER NOT NULL DEFAULT -1,  -- 非 cloze 用 -1 哨兵
     interval     REAL    NOT NULL DEFAULT 0,   -- 天，允许小数（hard 档 ×1.3）
     ease_factor  REAL    NOT NULL DEFAULT 2.5,
@@ -108,7 +109,8 @@ CREATE TABLE review (
     updated_at   INTEGER NOT NULL,
     sync_version INTEGER NOT NULL DEFAULT 0,
     deleted      INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (card_id, cloze_gid)
+    suspended    INTEGER NOT NULL DEFAULT 0,   -- 暂停：不进队列、不参与巩固，到期日保留
+    PRIMARY KEY (card_id, template_ord, cloze_gid)
 );
 
 -- first_seen_at 放在这里而不是 card 表：cloze 一张笔记有多个 gid，各组的首学
@@ -127,6 +129,7 @@ CREATE INDEX idx_review_wrong       ON review(wrong_count) WHERE wrong_count > 0
 CREATE TABLE review_log (
     id              TEXT PRIMARY KEY,          -- 客户端 UUID
     card_id         TEXT NOT NULL,
+    template_ord    INTEGER NOT NULL DEFAULT 0, -- 第几个模板（与 review 的三元主键对应）
     cloze_gid       INTEGER NOT NULL DEFAULT -1,
     rating          TEXT NOT NULL CHECK (rating IN ('again', 'hard', 'good')),
     duration        INTEGER NOT NULL DEFAULT 0, -- 毫秒

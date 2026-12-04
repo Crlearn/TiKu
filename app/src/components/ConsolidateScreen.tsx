@@ -57,7 +57,7 @@ const EMPTY: Session = {
   exhausted: false,
 };
 
-const keyOf = (it: ConsolidateItem) => `${it.card_id}:${it.cloze_gid}`;
+const keyOf = (it: ConsolidateItem) => `${it.card_id}:${it.template_ord}:${it.cloze_gid}`;
 
 /**
  * 会话推进是纯逻辑，单独抽成 reducer：答对移出队尾、答错留队尾，
@@ -163,7 +163,12 @@ export function ConsolidateScreen({ deckId, deckName, settings, onExit }: Props)
       try {
         if (correct) {
           // 答错不改库，不必往返一次
-          await api.consolidateResult(card.card_id, card.cloze_gid, true);
+          await api.consolidateResult(
+            card.card_id,
+            card.cloze_gid,
+            true,
+            card.template_ord,
+          );
         }
         dispatch({
           type: "answer",

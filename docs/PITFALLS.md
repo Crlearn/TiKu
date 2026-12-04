@@ -110,6 +110,12 @@
 42. **模板解析必须容错**。模板是可编辑数据，`{{#X}}` 少个 `{{/X}}` 就让整张卡空白是最糟的处理。现在未闭合块自动闭合到末尾、多余结束标记忽略、只有 `{{` 没有 `}}` 原样保留，问题记进 `Template::issues()`。写模板语法相关代码前先看 `template::tests::unclosed_and_stray_blocks_do_not_panic`。
 43. **`{{字段}}` 引用含填空的字段，答案永远不露**。没有 `cloze:` 前缀时 gid 传 -1，正反面都是遮罩；这不是「正面露答案」，而是「背面也看不到答案」。要遮揭必须写 `{{cloze:字段}}`，`Sides.warnings` 会提示。
 44. **填空单元要跟模板引用的字段走**。`blank_units_for_fields` 是按「内容 / Text / 正面…」猜第一个含填空的字段，模板若写 `{{cloze:答案}}` 就会和正文的 `{{blank:…}}` 顺序错位，「点一处揭一处」点开的是另一处。`render_card_sides` 现在回报 `cloze_field`，`map_queue_row` 优先按它算，猜的那套只作兜底。
+45. **SQLite 改不了主键，只能重建表**。`review` 从 `(card_id, cloze_gid)` 扩成三元时，做法是「建新表 → 拷数据 → DROP 旧表 → RENAME」，`PRAGMA foreign_keys` 在事务里是 no-op 所以别指望临时关掉它。**DROP TABLE 会连带删掉该表上的索引**（`sqlite_master` 里跟着消失），必须显式重建三条 `idx_review_*`，否则查询悄悄退化成全表扫、功能看起来还正常。
+46. **`review::count_wrong` 吃的是路径前缀，不是卡组 id**。`SUBTREE` 片段里的 `?1` 要的是 `/xxx/` 这种 `path LIKE` 前缀（`quota` 里就是先 `subtree_prefix` 再传）。直接把 `deck.id` 塞进去不报错、只返回 0，看着像「没有错题」。写测试断言计数时先解析前缀。
+47. **暂停不能只过滤队列，计数也要一起过滤**。只给 `fetch_new` / `fetch_due` 加 `suspended = 0`，侧栏「待新学 / 待复习」与错题数还是原来那套统计，会出现「数字说今天有 20 张、点进去 3 张」的假数。判定口径统一成「`deleted = 0 AND c.deleted = 0 AND suspended = 0`」，`deck_stats` 也一样。另外暂停**只写 `suspended`，不写 `deleted`**：一旦写 deleted，回收站会多出一堆「删掉的卡」，而暂停本来是随时可逆的。
+46. **重建表后自己验外键**。拷完立刻跑 `SELECT COUNT(*) FROM pragma_foreign_key_check('review')`，不干净就返回错误走回退——不然会留下一个「能打开但引用悬空」的库。
+47. **数索引别用 `LIKE 'idx_review_%'`**。`idx_review_log_card` / `idx_review_log_time` 也会命中，断言会得到 5 而不是 3。用 `name IN (...)` 精确列表。
+48. **多模板出卡后，所有按 `(card_id, cloze_gid)` 定位的 SQL 都要加 `template_ord`**。少加一处就是「评一个模板把另一个也评了」，而且不会报错——`review` 主键里 `template_ord` 靠前的行会先被命中。`grade` / `preview` / `undo_last_grade` / `consolidate::apply_result` 是必须改的四处。
 
 
 ## 八. 云同步（WebDAV / 百度网盘）
@@ -127,3 +133,5 @@
 4. 新建卡片弹窗不出现：要先点进卡组视图（入口在卡组视图里）。
 5. E2E 起后台 tauri dev 报 cargo os error 5 → 直接跑现成 debug exe 替代。
 6. 「不报错」的 bug 抓不到要靠实证断言：FTS 中文消失要数墨迹像素、开关失效要数 CSV 表头列数、沙箱误删要字节比对首尾中段。
+7. 后台起 dev 用 `run_in_background`，**命令里不要再加 `&`**——加了之后 shell 立刻退出（5 秒），GUI 子进程跟着被杀，表现为「日志文件 0 字节、端口不监听」。
+8. vite 只监听 `[::1]:1420` 时，`curl 127.0.0.1:1420` 返回 000 是正常的（要测 `http://[::1]:1420/`）；tauri 的 `localhost` 能解析过去，别误判成前端没起来。

@@ -11,6 +11,7 @@ function item(id: string): ConsolidateItem {
   return {
     card_id: id,
     deck_id: "d",
+    template_ord: 0,
     cloze_gid: -1,
     notetype_name: "基础问答",
     notetype_type: "QA",

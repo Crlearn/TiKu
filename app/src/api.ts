@@ -96,6 +96,9 @@ export const api = {
     invoke<number>("move_cards", { ids, deckId }),
   /** 批量追加标签（不覆盖已有），返回被改动过的卡片数 */
   addTags: (ids: string[], tags: string[]) => invoke<number>("add_tags", { ids, tags }),
+  /** 暂停 / 取消暂停：暂停的卡不进复习与巩固队列，到期日保留 */
+  setCardsSuspended: (ids: string[], suspended: boolean) =>
+    invoke<number>("set_cards_suspended", { ids, suspended }),
   duplicateCard: (id: string) => invoke<string>("duplicate_card", { id }),
   /** 拖拽排序：插到 prev 之后、next 之前（邻居基于「已移除拖拽项」的列表） */
   reorderCard: (cardId: string, prevId: string | null, nextId: string | null) =>
@@ -154,21 +157,27 @@ export const api = {
   /** 测验面板池子计数：所选卡组里未删卡片总数 */
   quizPoolCount: (deckIds: string[] | null) =>
     invoke<number>("quiz_pool_count", { deckIds }),
-  reviewPreview: (cardId: string, clozeGid = -1) =>
-    invoke<GradePreview>("review_preview", { cardId, clozeGid }),
-  gradeReview: (cardId: string, clozeGid: number, rating: Rating, durationMs: number) =>
-    invoke<GradeOutcome>("grade_review", { cardId, clozeGid, rating, durationMs }),
+  reviewPreview: (cardId: string, clozeGid = -1, templateOrd = 0) =>
+    invoke<GradePreview>("review_preview", { cardId, clozeGid, templateOrd }),
+  gradeReview: (
+    cardId: string,
+    clozeGid: number,
+    rating: Rating,
+    durationMs: number,
+    templateOrd = 0,
+  ) =>
+    invoke<GradeOutcome>("grade_review", { cardId, clozeGid, rating, durationMs, templateOrd }),
   /** 撤销该复习单元最近一次评分；null = 没有可撤销的记录 */
-  undoGrade: (cardId: string, clozeGid: number) =>
-    invoke<UndoOutcome | null>("undo_grade", { cardId, clozeGid }),
+  undoGrade: (cardId: string, clozeGid: number, templateOrd = 0) =>
+    invoke<UndoOutcome | null>("undo_grade", { cardId, clozeGid, templateOrd }),
 
   // ---- 错题巩固 ----
   /** 只含 wrong_count > 0 的复习单元，按错误次数降序 */
   consolidateQueue: (deckId?: string | null) =>
     invoke<ConsolidateItem[]>("consolidate_queue", { deckId: deckId ?? null }),
   /** 答对才消减 wrong_count；答错不动任何数据 */
-  consolidateResult: (cardId: string, clozeGid: number, correct: boolean) =>
-    invoke<number>("consolidate_result", { cardId, clozeGid, correct }),
+  consolidateResult: (cardId: string, clozeGid: number, correct: boolean, templateOrd = 0) =>
+    invoke<number>("consolidate_result", { cardId, clozeGid, correct, templateOrd }),
   consolidateSettings: () => invoke<ConsolidateSettings>("consolidate_settings"),
   listWrongCards: (deckId?: string | null) =>
     invoke<WrongCard[]>("list_wrong_cards", { deckId: deckId ?? null }),

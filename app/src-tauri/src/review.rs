@@ -190,6 +190,9 @@ pub struct Quota {
 pub struct QueueItem {
     pub card_id: String,
     pub deck_id: String,
+    /// 该单元的模板序号。同一张笔记多模板时会各出一条队列项，评分互不影响；
+    /// 前端评分/撤销必须把它原样带回去，否则会打到 ord=0 那个单元上。
+    pub template_ord: i64,
     pub cloze_gid: i64,
     pub notetype_name: String,
     pub notetype_type: String,
@@ -293,6 +296,7 @@ fn count_new_available(conn: &Connection, prefix: Option<&String>) -> rusqlite::
             "SELECT COUNT(*) FROM review r JOIN card c ON c.id = r.card_id
              WHERE r.deleted = 0 AND c.deleted = 0
                AND c.deck_id {SUBTREE}
+               AND r.suspended = 0
                AND r.state = 'new' AND r.first_seen_at IS NULL"
         ),
         params![prefix],
@@ -310,6 +314,7 @@ fn count_review_available(
             "SELECT COUNT(*) FROM review r JOIN card c ON c.id = r.card_id
              WHERE r.deleted = 0 AND c.deleted = 0
                AND c.deck_id {SUBTREE}
+               AND r.suspended = 0
                AND r.state != 'new' AND r.due_date <= ?2"
         ),
         params![prefix, today],
@@ -324,6 +329,7 @@ pub fn count_wrong(conn: &Connection, prefix: Option<&str>) -> rusqlite::Result<
             "SELECT COUNT(*) FROM review r JOIN card c ON c.id = r.card_id
              WHERE r.deleted = 0 AND c.deleted = 0
                AND c.deck_id {SUBTREE}
+               AND r.suspended = 0
                AND r.wrong_count > 0"
         ),
         params![prefix],
@@ -591,8 +597,10 @@ fn trace_sides(warnings: &[String]) {
     });
 }
 
+// 列顺序即 `map_queue_row` 的取值下标，末尾追加、不要插在中间。
 pub(crate) const QUEUE_COLUMNS: &str = "c.id, c.deck_id, r.cloze_gid, n.name, n.type, c.fields, c.tags,
-     r.state, r.interval, r.ease_factor, r.repetitions, r.due_date, n.templates, c.config";
+     r.state, r.interval, r.ease_factor, r.repetitions, r.due_date, n.templates, c.config,
+     r.template_ord";
 
 pub(crate) fn map_queue_row(r: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
     let fields: serde_json::Value =
@@ -608,6 +616,7 @@ pub(crate) fn map_queue_row(r: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
     let ease: f64 = r.get(9)?;
     let repetitions: i64 = r.get(10)?;
     let cloze_gid: i64 = r.get(2)?;
+    let template_ord: i64 = r.get(14)?;
     let sched = Sched {
         interval,
         ease_factor: ease,
@@ -617,9 +626,9 @@ pub(crate) fn map_queue_row(r: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
     };
 
     // 正反面一律走 template 模块：空模板兜底、FrontSide、条件块、缺字段容错
-    // 都在那儿，队列与巩固屏共用一个入口。ord 先固定 0，
-    // P1-8 把「这张卡属于第几个模板」落到数据里之后再改成从行里读。
-    let sides = crate::template::render_card_sides(&fields, &templates, 0, cloze_gid);
+    // 都在那儿，队列与巩固屏共用一个入口。ord 从行里带出来——
+    // 同一张笔记的第二个模板要渲染成另一道题，不能都落在 tpl0 上。
+    let sides = crate::template::render_card_sides(&fields, &templates, template_ord, cloze_gid);
     #[cfg(debug_assertions)]
     trace_sides(&sides.warnings);
     // 填空单元必须跟模板实际 `{{cloze:…}}` 的字段一致，否则「点一处揭一处」
@@ -635,6 +644,7 @@ pub(crate) fn map_queue_row(r: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
         blank_units,
         card_id: r.get(0)?,
         deck_id: r.get(1)?,
+        template_ord,
         cloze_gid: cloze_gid,
         notetype_name: r.get(3)?,
         notetype_type: r.get(4)?,
@@ -667,6 +677,7 @@ fn fetch_new(
          JOIN notetype n ON n.id = c.notetype_id
          WHERE r.deleted = 0 AND c.deleted = 0
            AND c.deck_id {SUBTREE}
+           AND r.suspended = 0
            AND r.state = 'new' AND r.first_seen_at IS NULL
          ORDER BY c.sort_key, r.cloze_gid
          LIMIT ?2"
@@ -691,6 +702,7 @@ fn fetch_due(
          JOIN notetype n ON n.id = c.notetype_id
          WHERE r.deleted = 0 AND c.deleted = 0
            AND c.deck_id {SUBTREE}
+           AND r.suspended = 0
            AND r.state != 'new' AND r.due_date <= ?2
          ORDER BY r.due_date, c.sort_key, r.cloze_gid
          LIMIT ?3"
@@ -740,6 +752,10 @@ pub fn build_queue(
 }
 
 /// 立即练习用：无视限额与到期日，直接取指定卡片的所有复习单元。
+///
+/// 这里刻意**不**过滤 `suspended`：暂停挡的是自动排进来的队列，用户右键
+/// 点名要练这张卡时再挡回去就成了「点了没反应」。评分照常推进调度，
+/// 暂停标记留着，练完它仍然不会自动出现在复习队列里。
 pub fn build_practice_queue(
     conn: &Connection,
     card_id: &str,
@@ -798,6 +814,11 @@ pub fn build_quiz_queue(
                 conds.join(" OR ")
             )
         };
+        // 暂停的卡不参与抽题；部分暂停的卡只贡献没暂停的单元
+        let where_clause = format!(
+            "{where_clause} AND EXISTS (SELECT 1 FROM review r
+                 WHERE r.card_id = card.id AND r.deleted = 0 AND r.suspended = 0)"
+        );
         // count 已 clamp 成受控整数，直接内联进 SQL 安全
         let mut stmt = conn.prepare(&format!(
             "SELECT id FROM card WHERE {where_clause} ORDER BY RANDOM() LIMIT {count}"
@@ -816,6 +837,7 @@ pub fn build_quiz_queue(
              JOIN card c ON c.id = r.card_id
              JOIN notetype n ON n.id = c.notetype_id
              WHERE r.deleted = 0 AND c.deleted = 0 AND c.id = ?1
+               AND r.suspended = 0
              ORDER BY r.cloze_gid"
         ))?;
         let rows = stmt.query_map(params![id], map_queue_row)?;
@@ -853,6 +875,7 @@ pub struct GradeOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoOutcome {
     pub card_id: String,
+    pub template_ord: i64,
     pub cloze_gid: i64,
     pub rating: String,
     pub interval: f64,
@@ -861,8 +884,13 @@ pub struct UndoOutcome {
 }
 
 /// 只算不写：给界面预显示「下次间隔」
-pub fn preview(conn: &Connection, card_id: &str, gid: i64) -> rusqlite::Result<GradePreview> {
-    let sched = read_sched(conn, card_id, gid)?;
+pub fn preview(
+    conn: &Connection,
+    card_id: &str,
+    template_ord: i64,
+    gid: i64,
+) -> rusqlite::Result<GradePreview> {
+    let sched = read_sched(conn, card_id, template_ord, gid)?;
     Ok(GradePreview {
         again: interval_label(apply(&sched, Rating::Again).interval),
         hard: interval_label(apply(&sched, Rating::Hard).interval),
@@ -870,11 +898,17 @@ pub fn preview(conn: &Connection, card_id: &str, gid: i64) -> rusqlite::Result<G
     })
 }
 
-fn read_sched(conn: &Connection, card_id: &str, gid: i64) -> rusqlite::Result<Sched> {
+fn read_sched(
+    conn: &Connection,
+    card_id: &str,
+    template_ord: i64,
+    gid: i64,
+) -> rusqlite::Result<Sched> {
     conn.query_row(
         "SELECT interval, ease_factor, repetitions, lapses, state
-         FROM review WHERE card_id = ?1 AND cloze_gid = ?2 AND deleted = 0",
-        params![card_id, gid],
+         FROM review
+         WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3 AND deleted = 0",
+        params![card_id, template_ord, gid],
         |r| {
             Ok(Sched {
                 interval: r.get(0)?,
@@ -898,12 +932,18 @@ struct UnitSnapshot {
     first_seen_at: Option<i64>,
 }
 
-fn read_unit(conn: &Connection, card_id: &str, gid: i64) -> rusqlite::Result<UnitSnapshot> {
+fn read_unit(
+    conn: &Connection,
+    card_id: &str,
+    template_ord: i64,
+    gid: i64,
+) -> rusqlite::Result<UnitSnapshot> {
     conn.query_row(
         "SELECT interval, ease_factor, repetitions, lapses, state,
                 due_date, wrong_count, first_seen_at
-         FROM review WHERE card_id = ?1 AND cloze_gid = ?2 AND deleted = 0",
-        params![card_id, gid],
+         FROM review
+         WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3 AND deleted = 0",
+        params![card_id, template_ord, gid],
         |r| {
             Ok(UnitSnapshot {
                 sched: Sched {
@@ -929,11 +969,12 @@ fn read_unit(conn: &Connection, card_id: &str, gid: i64) -> rusqlite::Result<Uni
 pub fn grade(
     conn: &Connection,
     card_id: &str,
+    template_ord: i64,
     gid: i64,
     rating: Rating,
     duration_ms: i64,
 ) -> rusqlite::Result<GradeOutcome> {
-    let snapshot = read_unit(conn, card_id, gid)?;
+    let snapshot = read_unit(conn, card_id, template_ord, gid)?;
     let before = &snapshot.sched;
     let after = apply(before, rating);
     let days = interval_days(after.interval);
@@ -945,15 +986,16 @@ pub fn grade(
 
     let n = tx.execute(
         "UPDATE review SET
-             interval = ?3, ease_factor = ?4, repetitions = ?5, lapses = ?6,
-             state = ?7, due_date = ?8,
-             wrong_count = wrong_count + ?9,
-             last_wrong_at = CASE WHEN ?9 > 0 THEN ?10 ELSE last_wrong_at END,
-             first_seen_at = COALESCE(first_seen_at, ?10),
-             updated_at = ?10
-         WHERE card_id = ?1 AND cloze_gid = ?2 AND deleted = 0",
+             interval = ?4, ease_factor = ?5, repetitions = ?6, lapses = ?7,
+             state = ?8, due_date = ?9,
+             wrong_count = wrong_count + ?10,
+             last_wrong_at = CASE WHEN ?10 > 0 THEN ?11 ELSE last_wrong_at END,
+             first_seen_at = COALESCE(first_seen_at, ?11),
+             updated_at = ?11
+         WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3 AND deleted = 0",
         params![
             card_id,
+            template_ord,
             gid,
             after.interval,
             after.ease_factor,
@@ -970,15 +1012,16 @@ pub fn grade(
     }
 
     tx.execute(
-        "INSERT INTO review_log (id, card_id, cloze_gid, rating, duration,
+        "INSERT INTO review_log (id, card_id, template_ord, cloze_gid, rating, duration,
                                  interval_before, interval_after, ease_before, ease_after,
                                  state_before, state_after, reviewed_at,
                                  due_before, repetitions_before, lapses_before,
                                  wrong_count_before, first_seen_before)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             uuid::Uuid::new_v4().to_string(),
             card_id,
+            template_ord,
             gid,
             rating.as_str(),
             duration_ms.max(0),
@@ -998,8 +1041,9 @@ pub fn grade(
     )?;
 
     let wrong_count: i64 = tx.query_row(
-        "SELECT wrong_count FROM review WHERE card_id = ?1 AND cloze_gid = ?2",
-        params![card_id, gid],
+        "SELECT wrong_count FROM review
+         WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3",
+        params![card_id, template_ord, gid],
         |r| r.get(0),
     )?;
 
@@ -1032,6 +1076,7 @@ pub fn grade(
 pub fn undo_last_grade(
     conn: &Connection,
     card_id: &str,
+    template_ord: i64,
     gid: i64,
 ) -> Result<Option<UndoOutcome>, String> {
     let row = conn
@@ -1040,10 +1085,10 @@ pub fn undo_last_grade(
                     due_before, repetitions_before, lapses_before,
                     wrong_count_before, first_seen_before
              FROM review_log
-             WHERE card_id = ?1 AND cloze_gid = ?2 AND deleted = 0
+             WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3 AND deleted = 0
              ORDER BY reviewed_at DESC, rowid DESC
              LIMIT 1",
-            params![card_id, gid],
+            params![card_id, template_ord, gid],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1078,11 +1123,24 @@ pub fn undo_last_grade(
     let n = tx
         .execute(
             "UPDATE review SET
-                 interval = ?3, ease_factor = ?4, repetitions = ?5, lapses = ?6,
-                 state = ?7, due_date = ?8, wrong_count = ?9, first_seen_at = ?10,
-                 updated_at = ?11
-             WHERE card_id = ?1 AND cloze_gid = ?2 AND deleted = 0",
-            params![card_id, gid, interval, ease, reps, lapses, state, due, wrong, first, now_ms()],
+                 interval = ?4, ease_factor = ?5, repetitions = ?6, lapses = ?7,
+                 state = ?8, due_date = ?9, wrong_count = ?10, first_seen_at = ?11,
+                 updated_at = ?12
+             WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3 AND deleted = 0",
+            params![
+                card_id,
+                template_ord,
+                gid,
+                interval,
+                ease,
+                reps,
+                lapses,
+                state,
+                due,
+                wrong,
+                first,
+                now_ms()
+            ],
         )
         .map_err(|e| e.to_string())?;
     if n == 0 {
@@ -1097,6 +1155,7 @@ pub fn undo_last_grade(
 
     Ok(Some(UndoOutcome {
         card_id: card_id.to_string(),
+        template_ord,
         cloze_gid: gid,
         rating,
         interval,
@@ -1248,7 +1307,7 @@ mod tests {
         assert_eq!(queue.len(), 2, "队列被限额截断");
 
         // 学掉一张后，今日已学 1，剩余 1
-        grade(&conn, &queue[0].card_id, queue[0].cloze_gid, Rating::Good, 1000).unwrap();
+        grade(&conn, &queue[0].card_id, queue[0].template_ord, queue[0].cloze_gid, Rating::Good, 1000).unwrap();
         let q2 = quota(&conn, Some(&deck.id)).unwrap();
         assert_eq!(q2.new_done, 1);
         assert_eq!(q2.new_left, 1);
@@ -1257,7 +1316,7 @@ mod tests {
         // 学满后队列为空
         let q3_queue = build_queue(&conn, Some(&deck.id), QueueMode::New).unwrap();
         assert_eq!(q3_queue.len(), 1);
-        grade(&conn, &q3_queue[0].card_id, q3_queue[0].cloze_gid, Rating::Hard, 800).unwrap();
+        grade(&conn, &q3_queue[0].card_id, q3_queue[0].template_ord, q3_queue[0].cloze_gid, Rating::Hard, 800).unwrap();
         let q3 = quota(&conn, Some(&deck.id)).unwrap();
         assert_eq!(q3.new_left, 0);
         assert!(build_queue(&conn, Some(&deck.id), QueueMode::New)
@@ -1277,7 +1336,7 @@ mod tests {
         let today = local_midnight_ms(&conn, 0).unwrap();
 
         // 新卡评「重来」→ 1 天后到期，今天不会再出现在复习入口
-        let out = grade(&conn, &cid, -1, Rating::Again, 500).unwrap();
+        let out = grade(&conn, &cid, 0, -1, Rating::Again, 500).unwrap();
         assert_eq!(out.interval, 1.0);
         assert_eq!(out.state, "relearning");
         assert_eq!(out.wrong_count, 1, "重来应累计 wrong_count");
@@ -1311,11 +1370,11 @@ mod tests {
         let cid = seed_card(&conn, &deck.id, "基期怎么算？", "现期/(1+增长率)");
 
         // 连评两次，撤销只回退最近一次
-        let first = grade(&conn, &cid, -1, Rating::Good, 100).unwrap();
-        let second = grade(&conn, &cid, -1, Rating::Hard, 100).unwrap();
+        let first = grade(&conn, &cid, 0, -1, Rating::Good, 100).unwrap();
+        let second = grade(&conn, &cid, 0, -1, Rating::Hard, 100).unwrap();
         assert!(second.interval > first.interval);
 
-        let undo = undo_last_grade(&conn, &cid, -1)
+        let undo = undo_last_grade(&conn, &cid, 0, -1)
             .unwrap()
             .expect("应有一条可撤销记录");
         assert_eq!(undo.rating, "hard");
@@ -1355,7 +1414,7 @@ mod tests {
         assert!(first_seen.is_some(), "first_seen_at 不该被撤销清掉");
 
         // 再撤一次：回到未学状态
-        let undo2 = undo_last_grade(&conn, &cid, -1)
+        let undo2 = undo_last_grade(&conn, &cid, 0, -1)
             .unwrap()
             .expect("第一次评分也可撤");
         assert_eq!(undo2.rating, "good");
@@ -1372,7 +1431,7 @@ mod tests {
         assert_eq!(first0, None, "撤销首次学习应回到未学");
 
         // 日志都作废后没有可撤的了
-        assert!(undo_last_grade(&conn, &cid, -1).unwrap().is_none());
+        assert!(undo_last_grade(&conn, &cid, 0, -1).unwrap().is_none());
         let alive: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM review_log WHERE card_id = ?1 AND deleted = 0",
@@ -1393,7 +1452,7 @@ mod tests {
         let deck = db::create_deck(&conn, "数量", None).unwrap();
         let cid = seed_card(&conn, &deck.id, "行程问题？", "路程=速度×时间");
 
-        let out = grade(&conn, &cid, -1, Rating::Good, 3000).unwrap();
+        let out = grade(&conn, &cid, 0, -1, Rating::Good, 3000).unwrap();
         assert_eq!(out.interval, 4.0);
         assert_eq!(out.state, "review");
         assert_eq!(out.due_date, local_midnight_ms(&conn, 4).unwrap());
@@ -1413,6 +1472,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// P0-5：暂停只挡队列，不动调度。取消暂停必须按原到期日回来，
+    /// 不能因为停了两周就凭空多排几次复习。
+    #[test]
+    fn suspended_cards_leave_queue_but_keep_schedule() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "暂停", None).unwrap();
+        let cid = seed_card(&conn, &deck.id, "行程问题？", "路程=速度×时间");
+
+        // 先答错一次：制造 wrong_count，也让状态离开 new
+        grade(&conn, &cid, 0, -1, Rating::Again, 500).unwrap();
+        // 拉到昨天，让它先出现在复习队列里
+        conn.execute(
+            "UPDATE review SET due_date = ?1 WHERE card_id = ?2",
+            params![local_midnight_ms(&conn, -1).unwrap(), cid],
+        )
+        .unwrap();
+        assert_eq!(
+            build_queue(&conn, Some(&deck.id), QueueMode::Review).unwrap().len(),
+            1,
+            "暂停前应该出题"
+        );
+        // count_wrong 吃的是「路径前缀」，不是卡组 id（quota 里也是先解析再传）
+        let prefix = subtree_prefix(&conn, Some(&deck.id)).unwrap();
+        assert_eq!(count_wrong(&conn, prefix.as_deref()).unwrap(), 1);
+
+        assert_eq!(
+            db::set_cards_suspended(&conn, &[cid.clone()], true).unwrap(),
+            1
+        );
+        assert!(
+            build_queue(&conn, Some(&deck.id), QueueMode::Mixed).unwrap().is_empty(),
+            "暂停的卡不能再进队列"
+        );
+        let q = quota(&conn, Some(&deck.id)).unwrap();
+        assert_eq!(q.review_available, 0, "侧栏待复习也要跟着归零");
+        assert_eq!(q.new_available, 0);
+        assert_eq!(count_wrong(&conn, prefix.as_deref()).unwrap(), 0);
+
+        // 到期日与状态原样保留，只多了个开关
+        let (flag, kept_due, state): (i64, i64, String) = conn
+            .query_row(
+                "SELECT suspended, due_date, state FROM review WHERE card_id = ?1",
+                params![cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(flag, 1);
+        assert_eq!(kept_due, local_midnight_ms(&conn, -1).unwrap());
+        assert_ne!(state, "new", "暂停不该把学习状态洗成 new");
+        assert_eq!(
+            conn.query_row(
+                "SELECT wrong_count FROM review WHERE card_id = ?1",
+                params![cid],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1,
+            "错题计数也不该被暂停清零"
+        );
+
+        // 重复暂停不改行数（幂等），取消后立刻按原到期日回到队列
+        assert_eq!(
+            db::set_cards_suspended(&conn, &[cid.clone()], true).unwrap(),
+            0,
+            "已经是暂停状态就不该再算一次改动"
+        );
+        db::set_cards_suspended(&conn, &[cid.clone()], false).unwrap();
+        let back = build_queue(&conn, Some(&deck.id), QueueMode::Review).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].card_id, cid);
+        assert_eq!(
+            conn.query_row(
+                "SELECT due_date FROM review WHERE card_id = ?1",
+                params![cid],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            kept_due,
+            "取消暂停后到期日还是暂停前那一天"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn mixed_queue_alternates_new_and_review() {
         let (db, dir) = temp_db();
@@ -1422,7 +1567,7 @@ mod tests {
         seed_card(&conn, &deck.id, "新卡", "答");
 
         // a 变成已学且到期
-        grade(&conn, &a, -1, Rating::Good, 100).unwrap();
+        grade(&conn, &a, 0, -1, Rating::Good, 100).unwrap();
         conn.execute(
             "UPDATE review SET due_date = ?1 WHERE card_id = ?2",
             params![local_midnight_ms(&conn, -1).unwrap(), a],
@@ -1445,10 +1590,128 @@ mod tests {
         let deck = db::create_deck(&conn, "预览", None).unwrap();
         let cid = seed_card(&conn, &deck.id, "预览题", "答");
 
-        let pv = preview(&conn, &cid, -1).unwrap();
-        let out = grade(&conn, &cid, -1, Rating::Good, 100).unwrap();
+        let pv = preview(&conn, &cid, 0, -1).unwrap();
+        let out = grade(&conn, &cid, 0, -1, Rating::Good, 100).unwrap();
         assert_eq!(pv.good, out.interval_label, "预显示的间隔必须与实际一致");
         assert_eq!(pv.again, "1 天");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_note_two_templates_makes_two_units() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "双向", None).unwrap();
+        let qa = db::list_notetypes(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.r#type == "QA")
+            .unwrap();
+
+        // 正向问问题、反向问答案，两个模板共用同一份字段
+        conn.execute(
+            "UPDATE notetype SET templates = ?1 WHERE id = ?2",
+            params![
+                r#"[{"name":"正","front":"{{问题}}","back":"{{答案}}"},
+                    {"name":"反","front":"{{答案}}","back":"{{问题}}"}]"#,
+                qa.id
+            ],
+        )
+        .unwrap();
+
+        let cid = db::create_card(
+            &conn,
+            &deck.id,
+            &qa.id,
+            serde_json::json!({ "问题": "Q", "答案": "A" }),
+            vec![],
+        )
+        .unwrap();
+
+        let units: Vec<(i64, i64)> = {
+            let mut stmt = conn
+                .prepare("SELECT template_ord, cloze_gid FROM review WHERE card_id = ?1 ORDER BY template_ord")
+                .unwrap();
+            stmt.query_map(params![cid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(units, vec![(0, -1), (1, -1)], "两个模板各一个调度单元");
+
+        let queue = build_queue(&conn, Some(&deck.id), QueueMode::New).unwrap();
+        assert_eq!(queue.len(), 2, "一张笔记在队列里出现两次");
+        let forward = queue.iter().find(|q| q.template_ord == 0).unwrap();
+        let backward = queue.iter().find(|q| q.template_ord == 1).unwrap();
+        assert_eq!(forward.front, "Q", "ord=0 用第一个模板渲染");
+        assert_eq!(backward.front, "A", "ord=1 用第二个模板渲染");
+
+        // 评 ord=0 不该把 ord=1 也学掉
+        grade(&conn, &cid, 0, -1, Rating::Good, 100).unwrap();
+        let states: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT template_ord, state FROM review WHERE card_id = ?1 ORDER BY template_ord")
+                .unwrap();
+            stmt.query_map(params![cid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(states[0].1, "review");
+        assert_eq!(states[1].1, "new", "另一个模板仍是新卡");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn undo_only_touches_its_own_template() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "双向撤销", None).unwrap();
+        let qa = db::list_notetypes(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.r#type == "QA")
+            .unwrap();
+        conn.execute(
+            "UPDATE notetype SET templates = ?1 WHERE id = ?2",
+            params![
+                r#"[{"name":"正","front":"{{问题}}","back":"{{答案}}"},
+                    {"name":"反","front":"{{答案}}","back":"{{问题}}"}]"#,
+                qa.id
+            ],
+        )
+        .unwrap();
+        let cid = db::create_card(
+            &conn,
+            &deck.id,
+            &qa.id,
+            serde_json::json!({ "问题": "Q", "答案": "A" }),
+            vec![],
+        )
+        .unwrap();
+
+        grade(&conn, &cid, 0, -1, Rating::Good, 100).unwrap();
+        grade(&conn, &cid, 1, -1, Rating::Hard, 100).unwrap();
+
+        let undone = undo_last_grade(&conn, &cid, 1, -1).unwrap().unwrap();
+        assert_eq!(undone.template_ord, 1);
+        assert_eq!(undone.rating, "hard");
+
+        let states: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT template_ord, state FROM review WHERE card_id = ?1 ORDER BY template_ord")
+                .unwrap();
+            stmt.query_map(params![cid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(states[0].1, "review", "撤 ord=1 不能把 ord=0 一起撤了");
+        assert_eq!(states[1].1, "new");
 
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);

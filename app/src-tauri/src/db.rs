@@ -198,6 +198,115 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         add_review_log_before_columns(conn)?;
         conn.pragma_update(None, "user_version", 8)?;
     }
+    if version < 9 {
+        // P1-8：一张笔记可以按多个模板各出一个复习单元，review 的主键从
+        // (card_id, cloze_gid) 扩成 (card_id, template_ord, cloze_gid)。
+        // SQLite 改不了主键，只能重建表再拷数据；存量行全部落在 ord = 0。
+        add_review_template_ord(conn)?;
+        conn.pragma_update(None, "user_version", 9)?;
+    }
+    if version < 10 {
+        // P0-5：暂停。只加一列开关，到期日原样留着，取消暂停就按原日子回来。
+        // 不新增 `suspended_at`：界面上「多久前暂停的」价值不大，
+        // 真要看时间可以直接读 `updated_at`。
+        add_review_suspended(conn)?;
+        conn.pragma_update(None, "user_version", 10)?;
+    }
+    Ok(())
+}
+
+/// v9 → v10：`review` 加 `suspended`。
+///
+/// 幂等加列：迁移中断后重试、或新库本来就有这一列，都不会报错。
+fn add_review_suspended(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "review", "suspended")? {
+        conn.execute(
+            "ALTER TABLE review ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// v8 → v9：`review` 加 `template_ord` 并重建为三元主键，`review_log` 同步加列。
+///
+/// 为什么不新增 `card_unit` 表：`review` 的一行本来就是「一个可独立调度的单元」，
+/// 只要主键容得下模板序号就够了。多一层表等于所有读写都多一次 JOIN，
+/// 而单元的存在性完全可以从 review 行（含软删）反推，没有额外信息可存。
+///
+/// 拷贝时把 `last_wrong_at` 等所有列原样带上；`deleted` 也保留——回收站里的
+/// 单元同样是历史的一部分，重建不该把删除标记洗掉。
+fn add_review_template_ord(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "review_log", "template_ord")? {
+        conn.execute(
+            "ALTER TABLE review_log ADD COLUMN template_ord INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    // 幂等：上次迁移中断后重试时，review 可能已经是新结构
+    if has_column(conn, "review", "template_ord")? {
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        "BEGIN;
+         CREATE TABLE review_v9 (
+             card_id      TEXT NOT NULL REFERENCES card(id) ON DELETE CASCADE,
+             template_ord INTEGER NOT NULL DEFAULT 0,
+             cloze_gid    INTEGER NOT NULL DEFAULT -1,
+             interval     REAL    NOT NULL DEFAULT 0,
+             ease_factor  REAL    NOT NULL DEFAULT 2.5,
+             due_date     INTEGER NOT NULL,
+             repetitions  INTEGER NOT NULL DEFAULT 0,
+             state        TEXT    NOT NULL DEFAULT 'new'
+                          CHECK (state IN ('new', 'learning', 'review', 'relearning')),
+             wrong_count  INTEGER NOT NULL DEFAULT 0,
+             lapses       INTEGER NOT NULL DEFAULT 0,
+             last_wrong_at INTEGER,
+             first_seen_at INTEGER,
+             created_at   INTEGER NOT NULL,
+             updated_at   INTEGER NOT NULL,
+             sync_version INTEGER NOT NULL DEFAULT 0,
+             deleted      INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (card_id, template_ord, cloze_gid)
+         );
+         INSERT INTO review_v9 (
+             card_id, template_ord, cloze_gid, interval, ease_factor, due_date,
+             repetitions, state, wrong_count, lapses, last_wrong_at, first_seen_at,
+             created_at, updated_at, sync_version, deleted
+         )
+         SELECT card_id, 0, cloze_gid, interval, ease_factor, due_date,
+                repetitions, state, wrong_count, lapses, last_wrong_at, first_seen_at,
+                created_at, updated_at, sync_version, deleted
+         FROM review;
+         DROP TABLE review;
+         ALTER TABLE review_v9 RENAME TO review;
+         COMMIT;",
+    )?;
+
+    // 索引跟着旧表一起被 DROP 掉了，重建。名字必须与 schema-v1.sql 一致，
+    // 否则新库与迁移库的索引集合会不同。
+    for sql in [
+        "CREATE INDEX IF NOT EXISTS idx_review_due         ON review(due_date) WHERE deleted = 0",
+        "CREATE INDEX IF NOT EXISTS idx_review_state_first ON review(state, first_seen_at) WHERE deleted = 0",
+        "CREATE INDEX IF NOT EXISTS idx_review_wrong       ON review(wrong_count) WHERE wrong_count > 0 AND deleted = 0",
+    ] {
+        conn.execute(sql, [])?;
+    }
+
+    // 重建是手工 SQL，跑完必须自己验一遍外键：万一拷贝漏行或 card 已被删，
+    // 这里会立刻炸出来，走回退而不是留个半坏的库。
+    let bad: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_check('review')",
+        [],
+        |r| r.get(0),
+    )?;
+    if bad > 0 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+            Some(format!("review 重建后外键不一致：{bad} 行")),
+        ));
+    }
     Ok(())
 }
 
@@ -564,6 +673,8 @@ pub struct CardSummary {
     pub state: Option<String>,
     /// 卡片级配置 JSON（如选择题「选项前显示字母」开关）。默认 `{}`。
     pub config: serde_json::Value,
+    /// 该卡的所有复习单元都处于暂停状态。暂停不进队列，到期日保留。
+    pub suspended: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -729,7 +840,9 @@ pub const CARD_SELECT_COLUMNS: &str = "c.id, c.deck_id, c.notetype_id, n.name, n
                       (SELECT MIN(r.due_date) FROM review r WHERE r.card_id = c.id AND r.deleted = 0),
                       (SELECT r.state FROM review r WHERE r.card_id = c.id AND r.deleted = 0
                        ORDER BY r.due_date LIMIT 1),
-                      c.config";
+                      c.config,
+                      COALESCE((SELECT MIN(r.suspended) FROM review r
+                                WHERE r.card_id = c.id AND r.deleted = 0), 0)";
 
 pub fn map_card_row(r: &Row) -> rusqlite::Result<CardSummary> {
     let tags_json: String = r.get(6)?;
@@ -747,6 +860,8 @@ pub fn map_card_row(r: &Row) -> rusqlite::Result<CardSummary> {
         due: r.get(10)?,
         state: r.get(11)?,
         config: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or(serde_json::Value::Object(Default::default())),
+        // 只有全部单元都暂停才算「这张卡暂停了」：MIN(suspended) = 1
+        suspended: r.get::<_, i64>(13)? != 0,
     })
 }
 
@@ -866,19 +981,42 @@ fn review_gids(
     Ok(if gids.is_empty() { vec![-1] } else { gids })
 }
 
+/// 该题型有哪些模板序号。模板是 JSON 数组，序号就是数组下标。
+///
+/// 兜底成 `[0]`：模板解析失败、或者题型被手工改成空数组时，宁可当单模板出一张卡，
+/// 也不要一张卡都不出。内置四种题型目前都只有一个模板，所以存量库的行为不变。
+fn template_ords(conn: &Connection, notetype_id: &str) -> rusqlite::Result<Vec<i64>> {
+    let raw: String = conn
+        .query_row(
+            "SELECT templates FROM notetype WHERE id = ?1",
+            params![notetype_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "[]".into());
+    let n = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    Ok((0..n.max(1) as i64).collect())
+}
+
 /// 建复习单元。新卡一律是 new、间隔 0、ease 2.5。
+///
+/// `ord` 是模板序号：同一 note 的每个模板各有一套单元，调度互不影响。
+/// 一套单元共用一份 gid 列表——多模板 + 填空的组合 Anki 本身不允许（填空只有
+/// 一个模板），这里按「共用」处理，省掉为每个模板单独解析 cloze 字段的成本。
 fn insert_review_units(
     conn: &Connection,
     card_id: &str,
+    ord: i64,
     gids: &[i64],
     now: i64,
 ) -> rusqlite::Result<()> {
     for gid in gids {
         conn.execute(
-            "INSERT INTO review (card_id, cloze_gid, interval, ease_factor, due_date, repetitions,
+            "INSERT INTO review (card_id, template_ord, cloze_gid, interval, ease_factor, due_date, repetitions,
                                  state, wrong_count, lapses, created_at, updated_at)
-             VALUES (?1, ?2, 0, 2.5, ?3, 0, 'new', 0, 0, ?3, ?3)",
-            params![card_id, gid, now],
+             VALUES (?1, ?2, ?3, 0, 2.5, ?4, 0, 'new', 0, 0, ?4, ?4)",
+            params![card_id, ord, gid, now],
         )?;
     }
     Ok(())
@@ -935,13 +1073,16 @@ pub(crate) fn insert_card_row(
     let tags_str = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
     let config_str = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());
     let gids = review_gids(conn, notetype_id, fields)?;
+    let ords = template_ords(conn, notetype_id)?;
 
     conn.execute(
         "INSERT INTO card (id, deck_id, notetype_id, fields, tags, config, sort_key, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
         params![id, deck_id, notetype_id, fields_str, tags_str, config_str, sort_key, now],
     )?;
-    insert_review_units(conn, id, &gids, now)?;
+    for ord in &ords {
+        insert_review_units(conn, id, *ord, &gids, now)?;
+    }
     search::upsert(conn, id, fields, &tags.to_vec())?;
     Ok(())
 }
@@ -972,7 +1113,7 @@ pub fn deck_stats(conn: &Connection) -> rusqlite::Result<DeckStats> {
     // 侧栏数字会比卡片列表顶部的「待新学」多算几个，看起来像假数。
     let new_cards: i64 = conn.query_row(
         "SELECT COUNT(*) FROM review r JOIN card c ON c.id = r.card_id
-         WHERE r.deleted = 0 AND c.deleted = 0
+         WHERE r.deleted = 0 AND c.deleted = 0 AND r.suspended = 0
            AND r.state = 'new' AND r.first_seen_at IS NULL",
         [],
         |r| r.get(0),
@@ -980,7 +1121,7 @@ pub fn deck_stats(conn: &Connection) -> rusqlite::Result<DeckStats> {
     let today = crate::review::local_midnight_ms(conn, 0)?;
     let due_today: i64 = conn.query_row(
         "SELECT COUNT(*) FROM review r JOIN card c ON c.id = r.card_id
-         WHERE r.deleted = 0 AND c.deleted = 0
+         WHERE r.deleted = 0 AND c.deleted = 0 AND r.suspended = 0
            AND r.state != 'new' AND r.due_date <= ?1",
         params![today],
         |r| r.get(0),
@@ -1131,24 +1272,21 @@ pub fn list_trash(conn: &Connection) -> rusqlite::Result<TrashItems> {
 }
 
 /// 恢复时只复活还在正文里的复习单元：编辑时主动删掉的 gid 不该跟着复活。
+///
+/// 走 `sync_review_units` 而不是自己按 gid 循环：模板数量在软删期间也可能变过
+/// （题型改过模板），对齐一遍能顺带把缺失的 (模板, gid) 补齐。
 fn revive_card(
     conn: &Connection,
     id: &str,
-    notetype_id: &str,
+    _notetype_id: &str,
     fields: &str,
     tags: &str,
-    now: i64,
+    _now: i64,
 ) -> rusqlite::Result<()> {
     let fields_v: serde_json::Value =
         serde_json::from_str(fields).unwrap_or(serde_json::Value::Null);
     let tags_v: Vec<String> = serde_json::from_str(tags).unwrap_or_default();
-    for gid in review_gids(conn, notetype_id, &fields_v)? {
-        conn.execute(
-            "UPDATE review SET deleted = 0, updated_at = ?1
-             WHERE card_id = ?2 AND cloze_gid = ?3 AND deleted = 1",
-            params![now, id, gid],
-        )?;
-    }
+    sync_review_units(conn, id, &fields_v)?;
     crate::search::upsert(conn, id, &fields_v, &tags_v)?;
     Ok(())
 }
@@ -1267,9 +1405,11 @@ pub fn update_card_with_config(
     Ok(())
 }
 
-/// 编辑后对齐复习单元：新增的 gid 补行，删掉的 gid 软删除。
+/// 编辑后对齐复习单元：新增的 (模板, gid) 补行，消失的软删除。
 ///
-/// 不硬删：那一行的 `review_log` 与调度历史还有用，gid 改回来时能接着用。
+/// 不硬删：那一行的 `review_log` 与调度历史还有用，gid 或模板改回来时能接着用。
+/// 模板数量变了（题型改模板）也走这里，所以按「模板 × gid」的笛卡尔积对齐，
+/// 而不是只看 gid。
 fn sync_review_units(
     conn: &Connection,
     card_id: &str,
@@ -1281,33 +1421,38 @@ fn sync_review_units(
         |r| r.get(0),
     )?;
     let desired = review_gids(conn, &notetype_id, fields)?;
+    let ords = template_ords(conn, &notetype_id)?;
     let now = now_ms();
 
-    let mut existing: Vec<i64> = Vec::new();
+    let mut existing: Vec<(i64, i64)> = Vec::new();
     {
-        let mut stmt = conn.prepare("SELECT cloze_gid FROM review WHERE card_id = ?1")?;
-        let rows = stmt.query_map(params![card_id], |r| r.get::<_, i64>(0))?;
+        let mut stmt =
+            conn.prepare("SELECT template_ord, cloze_gid FROM review WHERE card_id = ?1")?;
+        let rows = stmt.query_map(params![card_id], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))?;
         for row in rows {
             existing.push(row?);
         }
     }
 
-    for gid in &desired {
-        if existing.contains(gid) {
-            conn.execute(
-                "UPDATE review SET deleted = 0 WHERE card_id = ?1 AND cloze_gid = ?2",
-                params![card_id, gid],
-            )?;
-        } else {
-            insert_review_units(conn, card_id, &[*gid], now)?;
+    for ord in &ords {
+        for gid in &desired {
+            if existing.contains(&(*ord, *gid)) {
+                conn.execute(
+                    "UPDATE review SET deleted = 0
+                     WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3",
+                    params![card_id, ord, gid],
+                )?;
+            } else {
+                insert_review_units(conn, card_id, *ord, &[*gid], now)?;
+            }
         }
     }
-    for gid in existing {
-        if !desired.contains(&gid) {
+    for (ord, gid) in existing {
+        if !ords.contains(&ord) || !desired.contains(&gid) {
             conn.execute(
-                "UPDATE review SET deleted = 1, updated_at = ?3
-                 WHERE card_id = ?1 AND cloze_gid = ?2",
-                params![card_id, gid, now],
+                "UPDATE review SET deleted = 1, updated_at = ?4
+                 WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3",
+                params![card_id, ord, gid, now],
             )?;
         }
     }
@@ -1343,6 +1488,33 @@ pub fn delete_cards(conn: &Connection, ids: &[String]) -> rusqlite::Result<usize
     let mut n = 0;
     for id in ids {
         n += delete_card_in(&tx, id, now)?;
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
+/// 暂停 / 取消暂停。按卡生效：该卡所有未删除的复习单元一起改。
+///
+/// 只动 `suspended` 与 `updated_at`，`due_date` 一律不碰——取消暂停后按原
+/// 到期日回到队列，不会因为停了两周就凭空多排两次复习。也不写 `deleted`：
+/// 暂停是可逆状态，不是删除。
+///
+/// 返回实际改动的单元行数（已经是目标状态的不会重复计数）。
+pub fn set_cards_suspended(
+    conn: &Connection,
+    ids: &[String],
+    suspended: bool,
+) -> rusqlite::Result<usize> {
+    let now = now_ms();
+    let flag = i64::from(suspended);
+    let tx = conn.unchecked_transaction()?;
+    let mut n = 0;
+    for id in ids {
+        n += tx.execute(
+            "UPDATE review SET suspended = ?1, updated_at = ?2
+             WHERE card_id = ?3 AND deleted = 0 AND suspended <> ?1",
+            params![flag, now, id],
+        )?;
     }
     tx.commit()?;
     Ok(n)
@@ -1556,13 +1728,16 @@ pub fn duplicate_card(conn: &Connection, id: &str) -> rusqlite::Result<String> {
     let fields_val: serde_json::Value = serde_json::from_str(&fields).unwrap_or_default();
     let tags_val: Vec<String> = serde_json::from_str(&tags).unwrap_or_default();
     let gids = review_gids(conn, &notetype_id, &fields_val)?;
+    let ords = template_ords(conn, &notetype_id)?;
 
     conn.execute(
         "INSERT INTO card (id, deck_id, notetype_id, fields, tags, config, sort_key, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
         params![new_id, deck_id, notetype_id, fields, tags, config, sort_key, now],
     )?;
-    insert_review_units(conn, &new_id, &gids, now)?;
+    for ord in &ords {
+        insert_review_units(conn, &new_id, *ord, &gids, now)?;
+    }
 
     search::upsert(conn, &new_id, &fields_val, &tags_val)?;
 
@@ -1672,6 +1847,40 @@ mod tests {
         let path = dir.join("tiku.db");
         let db = Db::open(&path).expect("open db");
         (db, dir)
+    }
+
+    /// v10：暂停开关是幂等加列。重跑迁移不该炸，存量单元默认全部未暂停。
+    #[test]
+    fn migration_v10_adds_suspended_column() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        assert!(has_column(&conn, "review", "suspended").unwrap());
+        // 上次迁移中断后重试的路径
+        add_review_suspended(&conn).unwrap();
+        assert!(has_column(&conn, "review", "suspended").unwrap());
+
+        let deck = create_deck(&conn, "暂停迁移", None).unwrap();
+        let nts = list_notetypes(&conn).unwrap();
+        let qa = nts.iter().find(|n| n.r#type == "QA").unwrap();
+        let cid = create_card(
+            &conn,
+            &deck.id,
+            &qa.id,
+            serde_json::json!({ "问题": "q", "答案": "a" }),
+            vec![],
+        )
+        .unwrap();
+        let flag: i64 = conn
+            .query_row(
+                "SELECT suspended FROM review WHERE card_id = ?1",
+                params![cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(flag, 0, "新建的复习单元默认未暂停");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2959,6 +3168,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// 拿真实库的**副本**跑一次 v9 迁移，核对数据一条不少。
+    ///
+    /// 不碰活库：调用方先把 `data/tiku.db` 复制到别处，再把路径塞进环境变量。
+    ///   TIKU_DB_COPY=/d/tmp/tiku.db cargo test --lib migrate_real_db_copy -- --ignored --nocapture
+    #[test]
+    #[ignore = "需要一个真实库副本，路径走 TIKU_DB_COPY"]
+    fn migrate_real_db_copy() {
+        let Ok(p) = std::env::var("TIKU_DB_COPY") else {
+            eprintln!("跳过：没设 TIKU_DB_COPY");
+            return;
+        };
+        let path = std::path::PathBuf::from(p);
+        // 迁移前先记数（用只读连接，别触发迁移）
+        let read = |sql: &str| -> i64 {
+            let c = Connection::open(&path).unwrap();
+            c.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let before_version = read("PRAGMA user_version");
+        let cards = read("SELECT COUNT(*) FROM card");
+        let reviews = read("SELECT COUNT(*) FROM review");
+        println!("迁移前：v{before_version}，{cards} 张卡，{reviews} 条复习单元");
+
+        let db = Db::open(&path).unwrap();
+        let conn = db.0.lock().unwrap();
+        let after_version = guard::user_version(&conn).unwrap();
+        let cards_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM card", [], |r| r.get(0))
+            .unwrap();
+        let reviews_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM review", [], |r| r.get(0))
+            .unwrap();
+        println!("迁移后：v{after_version}，{cards_after} 张卡，{reviews_after} 条复习单元");
+
+        assert_eq!(after_version, guard::SCHEMA_VERSION);
+        assert_eq!(cards_after, cards, "卡片不能增删");
+        assert_eq!(reviews_after, reviews, "复习单元不能增删");
+
+        // 全部落在 ord = 0，且调度值没被洗掉
+        let nonzero: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM review WHERE template_ord <> 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nonzero, 0, "存量单元应全部落在第一个模板下");
+
+        let bad: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check('review')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(bad, 0, "外键必须干净");
+
+        let ok: String = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+    }
+
     #[test]
     fn search_reports_when_fallback_is_used() {
         let (db, dir) = temp_db();
@@ -2991,6 +3260,147 @@ mod tests {
         )
         .unwrap();
         assert!(fallback.degraded, "降级成单字 AND 后必须告诉界面");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v8 → v9：`review` 主键从二元扩成三元，是「重建表 + 拷数据」的重活，
+    /// 必须验证调度值原样搬过来、软删标记没被洗掉、外键还对得上。
+    #[test]
+    fn migration_v9_rebuilds_review_keeping_scheduling() {
+        let dir = std::env::temp_dir().join(format!("tiku-mig9-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("tiku.db");
+        let card_id;
+        {
+            let db = Db::open(&path).unwrap();
+            let conn = db.0.lock().unwrap();
+            let nts = list_notetypes(&conn).unwrap();
+            let qa = nts.iter().find(|n| n.r#type == "QA").unwrap();
+            let deck = create_deck(&conn, "旧库", None).unwrap();
+            card_id = create_card(
+                &conn,
+                &deck.id,
+                &qa.id,
+                serde_json::json!({"问题": "问", "答案": "答"}),
+                vec![],
+            )
+            .unwrap();
+            // 造一份有历史的调度，迁移后要逐字段一致
+            conn.execute(
+                "UPDATE review SET interval = 7.5, ease_factor = 2.1, repetitions = 3,
+                     state = 'review', wrong_count = 2, lapses = 1, first_seen_at = 12345
+                 WHERE card_id = ?1",
+                params![card_id],
+            )
+            .unwrap();
+
+            // 把库手工还原成 v8：二元主键的 review
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE review_v8 (
+                     card_id TEXT NOT NULL REFERENCES card(id) ON DELETE CASCADE,
+                     cloze_gid INTEGER NOT NULL DEFAULT -1,
+                     interval REAL NOT NULL DEFAULT 0,
+                     ease_factor REAL NOT NULL DEFAULT 2.5,
+                     due_date INTEGER NOT NULL,
+                     repetitions INTEGER NOT NULL DEFAULT 0,
+                     state TEXT NOT NULL DEFAULT 'new'
+                          CHECK (state IN ('new', 'learning', 'review', 'relearning')),
+                     wrong_count INTEGER NOT NULL DEFAULT 0,
+                     lapses INTEGER NOT NULL DEFAULT 0,
+                     last_wrong_at INTEGER,
+                     first_seen_at INTEGER,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     sync_version INTEGER NOT NULL DEFAULT 0,
+                     deleted INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (card_id, cloze_gid)
+                 );
+                 INSERT INTO review_v8 (
+                     card_id, cloze_gid, interval, ease_factor, due_date, repetitions,
+                     state, wrong_count, lapses, last_wrong_at, first_seen_at,
+                     created_at, updated_at, sync_version, deleted
+                 )
+                 SELECT card_id, cloze_gid, interval, ease_factor, due_date, repetitions,
+                        state, wrong_count, lapses, last_wrong_at, first_seen_at,
+                        created_at, updated_at, sync_version, deleted
+                 FROM review;
+                 DROP TABLE review;
+                 ALTER TABLE review_v8 RENAME TO review;
+                 DROP INDEX IF EXISTS idx_review_due;
+                 DROP INDEX IF EXISTS idx_review_state_first;
+                 DROP INDEX IF EXISTS idx_review_wrong;
+                 COMMIT;",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 8).unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let conn = db.0.lock().unwrap();
+        assert_eq!(
+            guard::user_version(&conn).unwrap(),
+            guard::SCHEMA_VERSION,
+            "重开后应升到最新版本"
+        );
+
+        let row: (i64, f64, f64, i64, String, i64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT template_ord, interval, ease_factor, repetitions, state,
+                        wrong_count, lapses, first_seen_at
+                 FROM review WHERE card_id = ?1",
+                params![card_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, 0, "存量单元落在第一个模板下");
+        assert_eq!(row.1, 7.5);
+        assert_eq!(row.2, 2.1);
+        assert_eq!(row.3, 3);
+        assert_eq!(row.4, "review");
+        assert_eq!(row.5, 2);
+        assert_eq!(row.6, 1);
+        assert_eq!(row.7, Some(12345));
+
+        // 新主键必须容得下同一张卡的第二个模板
+        conn.execute(
+            "INSERT INTO review (card_id, template_ord, cloze_gid, due_date, created_at, updated_at)
+             VALUES (?1, 1, -1, 0, 0, 0)",
+            params![card_id],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM review WHERE card_id = ?1",
+                params![card_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+
+        // 索引被重建（否则按 due 查会退化成全表扫）
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index'
+                   AND name IN ('idx_review_due', 'idx_review_state_first', 'idx_review_wrong')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 3, "三条 review 索引都应存在");
 
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);

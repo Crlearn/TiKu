@@ -62,6 +62,7 @@ pub fn run() {
             commands::update_card,
             commands::delete_card,
             commands::delete_cards,
+            commands::set_cards_suspended,
             commands::move_cards,
             commands::add_tags,
             commands::list_tags,
