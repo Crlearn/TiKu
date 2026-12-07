@@ -1,5 +1,5 @@
-# 依赖与构建产物
-app/node_modules/
+# 依赖与构建产物（node_modules 任意层级：app 的依赖与根下的 vite/vitest 缓存）
+node_modules/
 app/dist/
 app/src-tauri/target/
 
