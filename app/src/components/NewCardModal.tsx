@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { Plus, Trash2, X } from "lucide-react";
 import type { Node as PMNode } from "prosemirror-model";
 import { FieldEditor } from "../editor/FieldEditor";
 import { emptyDoc } from "../editor/schema";
@@ -11,11 +11,21 @@ import {
   valueToDoc,
 } from "../editor/serialize";
 import { parseChoice, readConfig, type ChoiceConfig } from "../lib/choice";
+import {
+  KNOWLEDGE_FIELDS,
+  KNOWLEDGE_LABELS,
+  newQuestion,
+  readQuestions,
+  withQuestions,
+  type KnowledgeKind,
+  type KnowledgeQuestion,
+} from "../lib/knowledge";
 import { mergeTags, parseTags, withoutTag } from "../lib/tags";
 import type { CardSummary, NotetypeInfo } from "../types";
 import { AnalysisBlock } from "./AnalysisBlock";
 import { ChoiceView } from "./ChoiceView";
 import { ContentView } from "./ContentView";
+import { KnowledgeQuestions } from "./KnowledgeQuestions";
 
 // ---------------- 新建卡的草稿（对齐 Anki 的 Draft Autosave 插件） ----------------
 // 编辑已有卡片走「关闭即保存」，不需要草稿；只有新建（还没 card id）才定时存草稿，
@@ -44,7 +54,7 @@ interface DraftContent {
   config: ChoiceConfig;
 }
 
-const DEFAULT_CONFIG: ChoiceConfig = { letters: true, analysisInline: false };
+const DEFAULT_CONFIG: ChoiceConfig = { letters: true, analysisInline: false, shuffle: false };
 
 function readDraft(ntId: string): DraftContent | null {
   try {
@@ -85,11 +95,12 @@ function docsJson(docs: Record<string, PMNode>): string {
 
 /** 内容签名：字段 + 卡片配置 + 标签一起比，改过任何一项都算「有改动」 */
 function contentSignature(
+  ntId: string,
   docs: Record<string, PMNode>,
   cfg: ChoiceConfig,
   tags: string[] = [],
 ): string {
-  return `${docsJson(docs)}|${cfg.letters}|${cfg.analysisInline}|${tags.join("\u0001")}`;
+  return `${ntId}|${docsJson(docs)}|${JSON.stringify(cfg)}|${tags.join("\u0001")}`;
 }
 
 interface Props {
@@ -148,7 +159,7 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
       const c = readConfig(editing.config);
       setCfg(c);
       setCardTags(editing.tags ?? []);
-      snapshotRef.current = contentSignature(next, c, editing.tags ?? []);
+      snapshotRef.current = contentSignature(editing.notetype_id, next, c, editing.tags ?? []);
     } else {
       const targetNt = ntId || notetypes[0]?.id || "";
       setNtId(targetNt);
@@ -168,10 +179,44 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
     () => (current ? [...current.fields].sort((a, b) => a.order - b.order) : []),
     [current],
   );
+  const questions = useMemo(
+    () => (current?.type === "KNOWLEDGE" ? readQuestions(cfg) : []),
+    [current, cfg],
+  );
 
   const setDoc = useCallback((name: string, doc: PMNode) => {
     setDocs((d) => ({ ...d, [name]: doc }));
   }, []);
+
+  const setQuestions = useCallback((next: KnowledgeQuestion[] | ((cur: KnowledgeQuestion[]) => KnowledgeQuestion[])) => {
+    setCfg((c) =>
+      withQuestions(c, typeof next === "function" ? next(readQuestions(c)) : next) as ChoiceConfig,
+    );
+  }, []);
+
+  const setQuestionField = useCallback((id: string, name: string, doc: PMNode) => {
+    setQuestions((cur) =>
+      cur.map((q) => (q.id === id ? { ...q, fields: { ...q.fields, [name]: doc } } : q)),
+    );
+  }, [setQuestions]);
+
+  const changeQuestionKind = useCallback((id: string, kind: KnowledgeKind) => {
+    setQuestions((cur) =>
+      cur.map((q) => {
+        if (q.id !== id) return q;
+        const fields: Record<string, unknown> = {};
+        for (const name of KNOWLEDGE_FIELDS[kind]) {
+          if (q.fields[name] !== undefined) fields[name] = q.fields[name];
+        }
+        return { ...q, kind, fields };
+      }),
+    );
+  }, [setQuestions]);
+
+  /**
+   * 把剪贴板截图插到第一个字段末尾。图推题在粉笔里截图后，
+   * 点一下这里就能直接开始画遮罩，不用「存图 → 找文件 → 插入」。
+   */
 
   /**
    * 换类型：把已输入内容按「字段顺序」搬到新字段上。
@@ -199,6 +244,14 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
     if (!editing) clearDraft(ntId);
     setNtId(nextId);
     setDocs(moved);
+    // 附题只在知识卡里有意义；离开时丢掉，回来时给一个空数组。
+    // 更新函数里直接读旧 cfg，避免连着切两次时拿到过期状态。
+    setCfg((c) => {
+      const { questions: _old, ...rest } = c;
+      return (next.type === "KNOWLEDGE"
+        ? withQuestions(rest, readQuestions(c))
+        : rest) as ChoiceConfig;
+    });
     setError(null);
 
     const lost = filled.length - nextFields.length;
@@ -265,7 +318,7 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
       return;
     }
     // 没改动就不重复写库、不弹「卡片已更新」
-    if (contentSignature(docs, cfg, cardTags) === snapshotRef.current) {
+    if (contentSignature(ntId, docs, cfg, cardTags) === snapshotRef.current) {
       onClose();
       return;
     }
@@ -328,16 +381,11 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
-          <label className="mb-1 block text-[12px] text-ink-soft">类型</label>
+          <label className="mb-1.5 block text-[12px] text-ink-soft">类型</label>
           <select
             value={ntId}
             onChange={(e) => changeNotetype(e.target.value)}
-            disabled={!!editing}
-            title={
-              editing
-                ? "已建好的卡片不能换题型：问答是问答，填空是填空，字段结构不同，硬转会丢内容"
-                : "换题型时已输入的内容会按字段顺序搬过去"
-            }
+            title="换题型时已输入的内容会按字段顺序搬过去；同组的复习进度保留"
             className="w-full rounded-md border border-line bg-paper px-2.5 py-1.5 text-[13px] outline-none focus:border-[#c9c1b5] disabled:opacity-60"
           >
             {notetypes.map((n) => (
@@ -347,12 +395,16 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
             ))}
           </select>
           {editing && (
-            <p className="-mt-2.5 mb-4 text-[11px] leading-relaxed text-ink-faint">
-              题型不可改：问答卡与填空卡的字段结构不同。要换个形态，就新建一张再把这边的字贴过去。
+            <p className="mt-2 mb-2 text-[11px] leading-relaxed text-ink-faint">
+              可换题型：字段按原顺序搬到新字段，放不下的末尾内容会丢；同一组复习进度保留。
             </p>
           )}
-          {typeNote && !editing && (
-            <p className="-mt-2.5 mb-4 rounded bg-[#fdf6e8] px-2 py-1 text-[11px] leading-relaxed text-[#8a6a2f]">
+          {typeNote && (
+            <p className={`mt-1.5 mb-4 rounded px-2.5 py-1.5 text-[11px] leading-relaxed ${
+              typeNote.includes("丢掉")
+                ? "bg-accent-soft text-accent"
+                : "bg-[#fdf6e8] text-[#8a6a2f]"
+            }`}>
               {typeNote}
             </p>
           )}
@@ -372,11 +424,20 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
                   answerText={choicePreview?.answerText ?? ""}
                   correct={choicePreview?.correct ?? new Set<string>()}
                   letters={cfg.letters}
+                  analysis={
+                    cfg.analysisInline
+                      ? docs["解析"]
+                        ? docToMarker(docs["解析"])
+                        : ""
+                      : ""
+                  }
                 />
-                <AnalysisBlock
-                  source={docs["解析"] ? docToMarker(docs["解析"]) : ""}
-                  inline={cfg.analysisInline}
-                />
+                {!cfg.analysisInline && (
+                  <AnalysisBlock
+                    source={docs["解析"] ? docToMarker(docs["解析"]) : ""}
+                    inline={false}
+                  />
+                )}
               </div>
             ) : (
               <div className="grid gap-4">
@@ -395,6 +456,12 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
                     </div>
                   );
                 })}
+                <KnowledgeQuestions
+                  questions={questions}
+                  revealed
+                  letters={cfg.letters}
+                  analysisInline={cfg.analysisInline}
+                />
               </div>
             )
           ) : (
@@ -429,6 +496,83 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
                 </div>
               ))}
             </div>
+          )}
+
+          {!preview && current?.type === "KNOWLEDGE" && (
+            <section className="mt-4 grid gap-2" data-knowledge-editor>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[12px] text-ink-soft">附题（可留空）</label>
+                <button
+                  onClick={() =>
+                    setQuestions((cur) => [
+                      ...cur,
+                      newQuestion(cur[cur.length - 1]?.kind ?? "CHOICE"),
+                    ])
+                  }
+                  className="flex items-center gap-1 rounded-md border border-line px-2 py-1 text-[11.5px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+                >
+                  <Plus size={11} strokeWidth={2} />
+                  加一道题
+                </button>
+              </div>
+
+              {questions.length === 0 && (
+                <p className="rounded-md border border-dashed border-line px-2.5 py-2 text-[11.5px] leading-relaxed text-ink-faint">
+                  这张卡可以只写内容。要配题就点「加一道题」，选择题 / 填空 / 问答都行。
+                </p>
+              )}
+
+              {questions.map((q, i) => (
+                <div
+                  key={q.id}
+                  className="grid gap-2 rounded-lg border border-line bg-paper p-2.5"
+                  data-knowledge-question={i}
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="grid h-4 w-4 place-items-center rounded-full bg-ink/85 text-[10px] leading-none text-paper">
+                      {i + 1}
+                    </span>
+                    <select
+                      value={q.kind}
+                      onChange={(e) => changeQuestionKind(q.id, e.target.value as KnowledgeKind)}
+                      className="rounded border border-line bg-surface px-1.5 py-0.5 text-[11.5px] outline-none focus:border-[#c9c1b5]"
+                    >
+                      {(Object.keys(KNOWLEDGE_LABELS) as KnowledgeKind[]).map((kind) => (
+                        <option key={kind} value={kind}>
+                          {KNOWLEDGE_LABELS[kind]}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      onClick={() => setQuestions((cur) => cur.filter((x) => x.id !== q.id))}
+                      title="删掉这道题"
+                      className="ml-auto grid h-5 w-5 place-items-center rounded text-ink-faint transition hover:bg-accent-soft hover:text-accent"
+                    >
+                      <Trash2 size={11} strokeWidth={1.8} />
+                    </button>
+                  </div>
+                  {KNOWLEDGE_FIELDS[q.kind].map((name, fi) => (
+                    <div key={name}>
+                      <label className="mb-0.5 block text-[11.5px] text-ink-soft">{name}</label>
+                      <FieldEditor
+                        doc={q.fields[name] ? valueToDoc(q.fields[name]) : null}
+                        onChange={(doc) => setQuestionField(q.id, name, doc)}
+                        onSave={() => void submit()}
+                        onError={setError}
+                        allowCloze={q.kind === "CLOZE" && name === "内容"}
+                        placeholder={
+                          q.kind === "CHOICE" && name === "选项"
+                            ? "一行一个选项…"
+                            : fi === 0
+                              ? "在这里输入…"
+                              : "可留空"
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </section>
           )}
 
           {!preview && (
@@ -486,6 +630,18 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
                   />
                   选项前显示 A / B / C / D
                   <span className="text-ink-faint">（选项一行一个，字母会自动补）</span>
+                </label>
+              )}
+              {(current?.type === "CHOICE" || current?.type === "KNOWLEDGE") && (
+                <label className="flex items-center gap-2 text-[11.5px] text-ink-soft">
+                  <input
+                    type="checkbox"
+                    checked={cfg.shuffle}
+                    onChange={(e) => setCfg((c) => ({ ...c, shuffle: e.target.checked }))}
+                    className="accent-ink"
+                  />
+                  本卡强制乱序
+                  <span className="text-ink-faint">（全局开关在设置里，可按卡组设范围）</span>
                 </label>
               )}
               <label className="flex items-center gap-2 text-[11.5px] text-ink-soft">

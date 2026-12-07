@@ -1,6 +1,11 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { applyTheme, readTheme } from "./lib/theme";
+
+// 首屏就应用主题，别等 React 挂载完再切导致闪一下白
+applyTheme(readTheme());
 import "./index.css";
 import { preloadMathJax } from "./lib/mathjax";
 
@@ -9,6 +14,8 @@ preloadMathJax();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>,
 );

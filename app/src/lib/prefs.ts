@@ -1,7 +1,7 @@
 /**
  * 界面偏好。存在 localStorage，跨会话生效，不占数据库。
  *
- * 目前两项：
+ * 目前三项：
  *   1. 填空被遮住时长什么样（bracket / underline）
  *      bracket   `[…]` 或 `[提示]`——看不见长度，但一屏里最不显眼
  *      underline 留白，宽度按被遮的字数撑——更接近纸质卷子的填空线，
@@ -10,6 +10,8 @@
  *   2. 代码专区要不要着色（on / off）
  *      关掉后代码只剩等宽字体与缩进，适合「只想看清结构」或者打印。
  *      这是全局开关：卡片里几十处代码，逐块设置没有意义。
+ *   3. 选项乱序（总开关 + 卡组范围）
+ *      打开后按范围自动生效，不用逐卡勾选；卡片自己的 shuffle 仍可强制开。
  */
 
 import { useSyncExternalStore } from "react";
@@ -106,4 +108,79 @@ export function setCodeColor(next: CodeColor) {
 
 export function useCodeColor(): CodeColor {
   return codeColor.use();
+}
+
+// ---------------- 选项乱序（全局） ----------------
+
+/**
+ * 全局的「选项乱序」偏好。
+ *
+ * 每张卡自己的 config.shuffle 仍然保留：那是「本卡强制开」；
+ * 这里管的是默认策略——打开后不用逐卡勾选，按卡组范围自动生效。
+ * 存在 localStorage，跟界面偏好一样不动数据库。
+ */
+export interface ShuffleScope {
+  enabled: boolean;
+  /** all = 全部卡组；decks = 仅 deckIds 里勾选的卡组 */
+  mode: "all" | "decks";
+  deckIds: string[];
+}
+
+const SHUFFLE_KEY = "tiku.shuffleScope";
+const defaultShuffleScope: ShuffleScope = { enabled: false, mode: "all", deckIds: [] };
+
+function readShuffleScope(): ShuffleScope {
+  try {
+    const raw = localStorage.getItem(SHUFFLE_KEY);
+    if (!raw) return { ...defaultShuffleScope };
+    const p = JSON.parse(raw) as Partial<ShuffleScope>;
+    return {
+      enabled: p.enabled === true,
+      mode: p.mode === "decks" ? "decks" : "all",
+      deckIds: Array.isArray(p.deckIds)
+        ? p.deckIds.filter((x): x is string => typeof x === "string")
+        : [],
+    };
+  } catch {
+    return { ...defaultShuffleScope };
+  }
+}
+
+let shuffleScope = readShuffleScope();
+const shuffleSubs = new Set<() => void>();
+
+export function getShuffleScope(): ShuffleScope {
+  return shuffleScope;
+}
+
+export function setShuffleScope(next: ShuffleScope) {
+  shuffleScope = next;
+  try {
+    localStorage.setItem(SHUFFLE_KEY, JSON.stringify(next));
+  } catch {
+    // 写不进去就只在本次会话生效
+  }
+  shuffleSubs.forEach((fn) => fn());
+}
+
+export function useShuffleScope(): ShuffleScope {
+  return useSyncExternalStore(
+    (cb) => {
+      shuffleSubs.add(cb);
+      return () => shuffleSubs.delete(cb);
+    },
+    () => shuffleScope,
+    () => shuffleScope,
+  );
+}
+
+/** 最终是否乱序：卡片自己强制开，或全局范围覆盖到了这张卡所在的卡组 */
+export function resolveShuffle(
+  scope: ShuffleScope,
+  cardShuffle: boolean,
+  deckId: string | undefined,
+): boolean {
+  if (cardShuffle) return true;
+  if (!scope.enabled) return false;
+  return scope.mode === "all" || (!!deckId && scope.deckIds.includes(deckId));
 }

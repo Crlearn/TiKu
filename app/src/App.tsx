@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CirclePause, CirclePlay, Copy, Eye, FolderPlus, Gauge, Hash, Pencil, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
+import { CalendarClock, CirclePause, CirclePlay, Copy, Eye, FolderPlus, Gauge, Hash, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X } from "lucide-react";
+
+/** 标签右键菜单里的预设色；空串 = 恢复默认（侧栏回到 # 图标） */
+const TAG_COLORS = [
+  { label: "朱砂", value: "#b8452f" },
+  { label: "赭石", value: "#9a6b3a" },
+  { label: "青碧", value: "#2f7a73" },
+  { label: "靛蓝", value: "#3f5e8a" },
+  { label: "紫檀", value: "#6b4f8a" },
+  { label: "灰墨", value: "#6b7280" },
+  { label: "恢复默认", value: "" },
+];
 import { api } from "./api";
 import type {
   CardSummary,
@@ -19,14 +31,18 @@ import { CardList } from "./components/CardList";
 import { CardDetailModal } from "./components/CardDetailModal";
 import { BackupModal } from "./components/BackupModal";
 import { CsvImportModal } from "./components/CsvImportModal";
+import { FenbiBridgeModal } from "./components/FenbiBridgeModal";
 import { ConfirmDialog, type DialogSpec } from "./components/ConfirmDialog";
 import { ConsolidateScreen } from "./components/ConsolidateScreen";
 import { ContextMenu, type MenuItem } from "./components/ContextMenu";
 import { DeckPicker } from "./components/DeckPicker";
 import { DeckLimitsModal } from "./components/DeckLimitsModal";
 import { NewCardModal } from "./components/NewCardModal";
+import { PdfImportModal } from "./components/PdfImportModal";
 import { ReviewLogModal } from "./components/ReviewLogModal";
 import { ReviewScreen } from "./components/ReviewScreen";
+import { ShortcutModal } from "./components/ShortcutModal";
+import { TemplateEditorModal } from "./components/TemplateEditorModal";
 import { Sidebar } from "./components/Sidebar";
 import { TrashModal } from "./components/TrashModal";
 import {
@@ -36,6 +52,12 @@ import {
   type BackupSettings,
 } from "./lib/backup";
 import { clearHistory, loadHistory, pushHistory, removeHistory } from "./lib/searchHistory";
+import { matchesBinding, readBindings, type Bindings } from "./lib/shortcuts";
+import { clearJournal, redoLast, setApplyHook, undoLast } from "./lib/journal";
+
+/** 不在批量模式时传给侧栏的空集合，保持引用稳定，免得每帧都换一个 Set */
+const EMPTY_DECK_SET: ReadonlySet<string> = new Set<string>();
+const EMPTY_TAG_SET: ReadonlySet<string> = new Set<string>();
 
 type MenuState =
   | { kind: "deck"; x: number; y: number; deck: DeckNode }
@@ -65,8 +87,19 @@ export default function App() {
   const [backupOpen, setBackupOpen] = useState(false);
   const [reviewLogOpen, setReviewLogOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
+  /** 快捷键设置。改完即时生效，不用重启 */
+  const [shortcutOpen, setShortcutOpen] = useState(false);
+  const [templateOpen, setTemplateOpen] = useState(false);
+  const [pdfOpen, setPdfOpen] = useState(false);
+  const [shortcuts, setShortcuts] = useState<Bindings>(readBindings);
   /** CSV 导入向导：独立入口，不跟「数据与备份」混在一起 */
   const [csvOpen, setCsvOpen] = useState(false);
+  /** 粉笔网页版收题的桥接设置 */
+  const [fenbiOpen, setFenbiOpen] = useState(false);
+  /** 侧栏卡组批量删除：非 null 表示正在多选 */
+  const [deckBatch, setDeckBatch] = useState<Set<string> | null>(null);
+  /** 侧栏标签批量删除：存标签 id，非 null 表示正在多选 */
+  const [tagBatch, setTagBatch] = useState<Set<string> | null>(null);
   /** 正在改限额的卡组；null = 弹窗关闭 */
   const [limitsDeck, setLimitsDeck] = useState<DeckNode | null>(null);
   /** 备份偏好（目录、是否带图、保留份数、每日自动备份） */
@@ -119,6 +152,22 @@ export default function App() {
       // 隐私模式禁写 localStorage：本次会话仍生效，不影响功能
     }
   }, []);
+  /** 父组列表是否连子组的卡一起显示。默认关，只看直属卡；要聚合就点开。 */
+  const [includeChildren, setIncludeChildren] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("tiku.includeChildren") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const changeIncludeChildren = useCallback((value: boolean) => {
+    setIncludeChildren(value);
+    try {
+      localStorage.setItem("tiku.includeChildren", value ? "1" : "0");
+    } catch {
+      /* 隐私模式禁写：本次会话仍生效 */
+    }
+  }, []);
   const searchSeq = useRef(0);
   /** 键盘导航高亮的卡片 */
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -146,6 +195,11 @@ export default function App() {
     quiz?: number;
     /** 测验的卡组范围（各含子组），null = 全库；可与当前所选卡组不同 */
     quizDecks?: string[] | null;
+    /** 举一反三：按标签抽题，排除当前这张 */
+    quizTag?: string | null;
+    quizExclude?: string | null;
+    /** 举一反三按「实际出题数」截断（后端按卡抽会展开多单元） */
+    quizUnitLimit?: number | null;
   } | null>(null);
 
   /** 云端是否有比本地新的备份（启动时查一次，多设备场景提示拉取） */
@@ -172,12 +226,14 @@ export default function App() {
     async (deckId: string | null) => {
       setLoading(true);
       try {
-        setCards(await api.listCards(deckId, filterTag, filterType, cardSort));
+        setCards(
+          await api.listCards(deckId, filterTag, filterType, cardSort, includeChildren),
+        );
       } finally {
         setLoading(false);
       }
     },
-    [filterTag, filterType, cardSort],
+    [filterTag, filterType, cardSort, includeChildren],
   );
 
   const refreshWrong = useCallback(async (deckId: string | null) => {
@@ -298,6 +354,20 @@ export default function App() {
   }, [view, query, selected, runSearch, refreshCards, refreshWrong, refreshQuota]);
 
   /**
+   * 撤销 / 重做把库改回去之后要重拉界面。走 ref 拿最新的 refreshList，
+   * 不然闭包里还攥着记录那一刻的筛选条件。
+   */
+  const refreshListRef = useRef(refreshList);
+  refreshListRef.current = refreshList;
+  const refreshAfterUndo = useCallback(async () => {
+    await Promise.all([refreshListRef.current(), refreshMeta()]);
+  }, [refreshMeta]);
+  useEffect(() => {
+    setApplyHook(refreshAfterUndo);
+    return () => setApplyHook(null);
+  }, [refreshAfterUndo]);
+
+  /**
    * 首屏与「恢复备份」之后都用这一套：整个库可能全变了，
    * 卡组、统计、模板、标签、列表、限额一次拉齐。恢复后当前选中的卡组
    * 很可能已经不存在，所以列表按全库拉，选中项由调用方置空。
@@ -411,6 +481,68 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [navOpen]);
 
+  /**
+   * 全局热键（Ctrl+Alt+N）由 Rust 注册，按下时把窗口叫到前台并广播 `quick-capture`。
+   * 这里只负责打开主窗口里的新建卡片浮层——复用同一个 ProseMirror 实例，
+   * 不再开第二个 WebView（多开吃内存，且状态容易和主窗口岔开）。
+   */
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    listen("quick-capture", () => {
+      if (!alive || guard?.readOnly || session) return;
+      setNavOpen(false);
+      setQuery("");
+      setResults(null);
+      setView("deck");
+      setEditingCard(null);
+      if (!selected && decks.length === 0) {
+        setHint("先新建一个卡组，再用 Ctrl+Alt+N 快速记卡");
+        return;
+      }
+      if (!selected) setSelected(decks[0].id);
+      setModalOpen(true);
+    })
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {
+        // 非 Tauri 环境（纯浏览器）没有事件通道，忽略即可
+      });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [guard, session, selected, decks]);
+
+  /**
+   * 浏览器扩展收进一张题后，后端广播 `fenbi-ingested`。
+   * 用户可能正停在别的卡组，这里只做「不动浏览位置」的刷新，并给一句提示。
+   */
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    listen("fenbi-ingested", () => {
+      if (!alive) return;
+      setHint("已从粉笔收进一张题");
+      void reloadAll().catch(() => {
+        // 刷新失败不打扰：下次切卡组还会重拉
+      });
+    })
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {
+        // 非 Tauri 环境忽略
+      });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [reloadAll]);
+
   function handleSelect(id: string | null) {
     setSelected(id);
     setNavOpen(false);
@@ -424,6 +556,27 @@ export default function App() {
     setView("deck");
     setNavOpen(false);
     setQuery("");
+  }
+
+  /** 新建空标签：还没贴到任何卡上，也能在侧栏看见 */
+  async function handleCreateTag(name: string) {
+    try {
+      const t = await api.createTag(name);
+      await refreshMeta();
+      setHint(`已新建标签 #${t.tag}`);
+    } catch (e) {
+      setHint(`新建标签失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  /** 标签拖排序：后端算出新的 fractional index，回来整表重排 */
+  async function handleReorderTag(id: string, prev: string | null, next: string | null) {
+    try {
+      await api.reorderTag(id, prev, next);
+      await refreshMeta();
+    } catch (e) {
+      setHint(`标签排序失败：${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /**
@@ -452,6 +605,16 @@ export default function App() {
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  /** 7 天冲刺：近 7 天出错且还没消化的单元，直接用复习界面跑一轮 */
+  function handleSelectSprint() {
+    setNavOpen(false);
+    if ((quota?.sprint_available ?? 0) === 0) {
+      setHint("近 7 天没有仍待消化的错题");
+      return;
+    }
+    setSession({ mode: "sprint", cardId: null, stage: "review" });
   }
 
   /**
@@ -520,10 +683,15 @@ export default function App() {
   ) {
     if (editingCard) {
       try {
-        await api.updateCard(editingCard.id, fields, tags, config);
+        const changedType = notetypeId !== editingCard.notetype_id;
+        if (changedType) {
+          await api.changeCardNotetype(editingCard.id, notetypeId, fields, tags, config);
+        } else {
+          await api.updateCard(editingCard.id, fields, tags, config);
+        }
         // 标签可能改了，侧栏的标签清单要跟着刷新
         await Promise.all([refreshList(), refreshMeta()]);
-        setHint("卡片已更新");
+        setHint(changedType ? "题型已更换，内容按字段顺序搬运" : "卡片已更新");
       } catch (e) {
         setError(String(e));
       }
@@ -546,7 +714,7 @@ export default function App() {
   async function handleRemoveTag(card: CardSummary, tag: string) {
     try {
       const next = card.tags.filter((t) => t !== tag);
-      await api.updateCard(card.id, card.fields, next, card.config);
+      await api.updateCard(card.id, card.fields, next, card.config, `摘掉标签 #${tag}`);
       setViewCard((c) => (c && c.id === card.id ? { ...c, tags: next } : c));
       await Promise.all([refreshList(), refreshMeta()]);
       setHint(`已摘掉 #${tag}`);
@@ -601,6 +769,14 @@ export default function App() {
         onSelect: () => setLimitsDeck(deck),
       },
       {
+        label: "批量删除卡组…",
+        icon: <Trash2 size={14} strokeWidth={1.7} />,
+        onSelect: () => {
+          setTagBatch(null);
+          setDeckBatch(new Set([deck.id]));
+        },
+      },
+      {
         label: "删除卡组",
         danger: true,
         icon: <Trash2 size={14} strokeWidth={1.7} />,
@@ -622,6 +798,74 @@ export default function App() {
           }),
       },
     ];
+  }
+
+  /**
+   * 批量删除卡组。选中的可能是同一棵子树里的父与子，先只留最上层的：
+   * 删父组本来就级联，子组再删一次纯属多余，统计也会重复。
+   */
+  function handleDeckBatchDelete() {
+    if (!deckBatch || deckBatch.size === 0) return;
+    const byId = new Map(decks.map((d) => [d.id, d]));
+    const roots = decks.filter((d) => {
+      if (!deckBatch.has(d.id)) return false;
+      let p = d.parent_id;
+      while (p) {
+        if (deckBatch.has(p)) return false;
+        p = byId.get(p)?.parent_id ?? null;
+      }
+      return true;
+    });
+    if (roots.length === 0) {
+      setDeckBatch(null);
+      return;
+    }
+    const affected = decks.filter((d) => roots.some((r) => d.path.startsWith(r.path)));
+    const cardTotal = affected.reduce((n, d) => n + d.card_count, 0);
+    setDialog({
+      title: `删除 ${roots.length} 个卡组？`,
+      description:
+        roots.length === 1
+          ? `「${roots[0].name}」连同子卡组一起删除，共 ${affected.length} 个卡组、${cardTotal} 张卡片。删除后可在回收站恢复。`
+          : `选中的 ${roots.length} 个卡组（含子组共 ${affected.length} 个）和 ${cardTotal} 张卡片会被移除。删除后可在回收站恢复。`,
+      confirmText: "删除",
+      danger: true,
+      onConfirm: async () => {
+        // 整批一起删、一起撤：逐个记步会让 Ctrl+Z 只恢复最后一个卡组
+        await api.deleteDecks(roots.map((d) => d.id));
+        setDeckBatch(null);
+        const remaining = await refreshMeta();
+        if (selected && !remaining.some((d) => d.id === selected)) {
+          setSelected(null);
+          await refreshCards(null);
+        }
+        setHint(`已删除 ${roots.length} 个卡组`);
+      },
+    });
+  }
+
+  /** 批量删除标签：选中的是标签 id，映射回名字后整批一次删、一步撤销 */
+  function handleTagBatchDelete() {
+    if (!tagBatch || tagBatch.size === 0) return;
+    const picked = tags.filter((t) => tagBatch.has(t.id));
+    if (picked.length === 0) {
+      setTagBatch(null);
+      return;
+    }
+    const names = picked.map((t) => t.tag);
+    setDialog({
+      title: `删除 ${picked.length} 个标签？`,
+      description: `会从卡片上摘掉 ${names.map((n) => `#${n}`).join("、")}；卡片本身不受影响，可用 Ctrl+Z 撤销。`,
+      confirmText: "删除",
+      danger: true,
+      onConfirm: async () => {
+        const n = await api.deleteTags(names);
+        setTagBatch(null);
+        if (filterTag && names.includes(filterTag)) setFilterTag(null);
+        await Promise.all([refreshMeta(), refreshList()]);
+        setHint(`已删除 ${picked.length} 个标签，从 ${n} 张卡上摘掉`);
+      },
+    });
   }
 
   function tagMenuItems(t: TagStat): MenuItem[] {
@@ -651,7 +895,35 @@ export default function App() {
             },
           }),
       },
+      ...TAG_COLORS.map((c) => ({
+        label: c.label,
+        icon: c.value ? (
+          <span
+            className="h-3 w-3 rounded-full ring-1 ring-black/10"
+            style={{ backgroundColor: c.value }}
+          />
+        ) : (
+          <Hash size={14} strokeWidth={1.7} />
+        ),
+        onSelect: async () => {
+          try {
+            await api.setTagColor(t.id, c.value);
+            await refreshMeta();
+            setHint(`#${t.tag} 已改为${c.label}`);
+          } catch (e) {
+            setHint(`改色失败：${e instanceof Error ? e.message : String(e)}`);
+          }
+        },
+      })),
       { label: "", separator: true, onSelect: () => {} },
+      {
+        label: "批量删除标签…",
+        icon: <Trash2 size={14} strokeWidth={1.7} />,
+        onSelect: () => {
+          setDeckBatch(null);
+          setTagBatch(new Set([t.id]));
+        },
+      },
       {
         label: "删除这个标签",
         danger: true,
@@ -671,6 +943,34 @@ export default function App() {
           }),
       },
     ];
+  }
+
+  /** 右键「改到期」默认给明天 09:00，免得一进来就填今天、保存后立刻出队 */
+  function defaultDueInput(): string {
+    const d = new Date();
+    d.setDate(d.getDate() + 1);
+    d.setHours(9, 0, 0, 0);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  /** 解析 YYYY-MM-DD 或 YYYY-MM-DD HH:mm，按本机时区；null = 格式不对 */
+  function parseDueInput(s: string): number | null {
+    const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?$/.exec(s.trim());
+    if (!m) return null;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const h = m[4] ? Number(m[4]) : 9;
+    const mi = m[5] ? Number(m[5]) : 0;
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59) return null;
+    const t = new Date(y, mo - 1, d, h, mi, 0, 0).getTime();
+    // 回读一次，挡住 2 月 30 日被 Date 静默滚到 3 月 3 日
+    const chk = new Date(t);
+    if (chk.getFullYear() !== y || chk.getMonth() !== mo - 1 || chk.getDate() !== d) {
+      return null;
+    }
+    return t;
   }
 
   function cardMenuItems(card: CardSummary): MenuItem[] {
@@ -701,6 +1001,49 @@ export default function App() {
             setError(String(e));
           }
         },
+      },
+      {
+        label: "改到期…",
+        icon: <CalendarClock size={14} strokeWidth={1.7} />,
+        onSelect: () =>
+          setDialog({
+            title: "改到期",
+            description:
+              "只改到期时间，间隔、熟练度、错误次数都不变，也不写复习日志。格式：YYYY-MM-DD 或 YYYY-MM-DD HH:mm；填过去的日期会立刻进队列。",
+            input: {
+              value: defaultDueInput(),
+              label: "到期时间",
+              placeholder: "2026-12-06 09:00",
+            },
+            confirmText: "保存",
+            onConfirm: async (value) => {
+              const due = parseDueInput(value);
+              if (due === null) {
+                throw new Error("日期格式不对，请写成 2026-12-06 或 2026-12-06 09:00");
+              }
+              await api.setCardsDue([card.id], due);
+              await Promise.all([refreshList(), refreshMeta()]);
+              setHint("已改到期，列表与计数已更新");
+            },
+          }),
+      },
+      {
+        label: "重置进度",
+        danger: true,
+        icon: <RotateCcw size={14} strokeWidth={1.7} />,
+        onSelect: () =>
+          setDialog({
+            title: "重置这张卡的进度？",
+            description:
+              "所有复习单元回到新卡：间隔、熟练度、遗忘次数、错题标记清零，暂停也会解除。复习记录保留，此操作不能撤销。",
+            confirmText: "重置",
+            danger: true,
+            onConfirm: async () => {
+              const n = await api.resetCardsProgress([card.id]);
+              await Promise.all([refreshList(), refreshMeta()]);
+              setHint(`已重置 ${n} 个复习单元，按新卡重新排`);
+            },
+          }),
       },
       { label: "", separator: true, onSelect: () => {} },
       {
@@ -838,6 +1181,21 @@ export default function App() {
     }
   }
 
+  /** 侧栏拖动插到某组前面（同级排序） */
+  async function handleReorderDeck(id: string, beforeId: string) {
+    try {
+      await api.reorderDeckBefore(id, beforeId);
+      const target = decks.find((d) => d.id === beforeId);
+      // 目标藏在收起的父组里时先展开，否则刚插过去那一行看不见
+      const parent = target?.parent_id ? decks.find((d) => d.id === target.parent_id) : null;
+      if (parent?.collapsed) await api.setDeckCollapsed(parent.id, false);
+      await refreshMeta();
+      setHint("已调整卡组顺序");
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   async function handleBatchMove(deckId: string) {
     const ids = [...picked];
     setDeckPickerOpen(false);
@@ -920,7 +1278,67 @@ export default function App() {
   // 键盘导航：↑↓ 选中、Enter 打开详情、Esc 退出多选。输入框里不抢键，有弹层时不响应
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (session || modalOpen || dialog || menu || viewCard || deckPickerOpen) return;
+      // 任何弹层 / 会话打开时，全局撤销都让位：在回收站、备份、导入面板里按
+      // Ctrl+Z 却把背后的卡片撤了，是比「没反应」更糟的意外
+      if (
+        session ||
+        modalOpen ||
+        dialog ||
+        menu ||
+        viewCard ||
+        deckPickerOpen ||
+        navOpen ||
+        backupOpen ||
+        reviewLogOpen ||
+        trashOpen ||
+        shortcutOpen ||
+        templateOpen ||
+        pdfOpen ||
+        csvOpen ||
+        fenbiOpen ||
+        limitsDeck
+      ) {
+        return;
+      }
+
+      // 全局撤销 / 重做：Ctrl+Z 退一步，Ctrl+Shift+Z 或 Ctrl+Y 再走回来。
+      // 焦点在输入框或正文编辑器里时让出去——那里有自己的撤销，抢过来会整卡回滚。
+      const el = e.target as HTMLElement | null;
+      const inField =
+        !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
+      if (!inField && (e.ctrlKey || e.metaKey) && !e.altKey) {
+        const key = e.key.toLowerCase();
+        const wantUndo = key === "z" && !e.shiftKey;
+        const wantRedo = (key === "z" && e.shiftKey) || key === "y";
+        if (wantUndo || wantRedo) {
+          e.preventDefault();
+          const back = wantRedo;
+          void (back ? redoLast() : undoLast())
+            .then((entry) => {
+              if (!entry) {
+                setHint(back ? "没有可重做的操作" : "没有可撤销的操作");
+                return;
+              }
+              setHint(`${back ? "已重做" : "已撤销"}：${entry.label}`);
+            })
+            .catch((err) =>
+              setError(`${back ? "重做" : "撤销"}失败：${err instanceof Error ? err.message : String(err)}`),
+            );
+          return;
+        }
+      }
+
+      // 全局快捷键先于「输入框不抢键」：Ctrl+F 就是为了把光标送进搜索框
+      if (matchesBinding(e, shortcuts.search)) {
+        e.preventDefault();
+        document.querySelector<HTMLInputElement>("[data-search-input]")?.focus();
+        return;
+      }
+      if (matchesBinding(e, shortcuts.newCard)) {
+        e.preventDefault();
+        openNewCard();
+        return;
+      }
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
         return;
@@ -956,7 +1374,28 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [visibleCards, activeId, session, modalOpen, dialog, menu, viewCard, picked, deckPickerOpen]);
+  }, [
+    visibleCards,
+    activeId,
+    session,
+    modalOpen,
+    dialog,
+    menu,
+    viewCard,
+    picked,
+    deckPickerOpen,
+    navOpen,
+    backupOpen,
+    reviewLogOpen,
+    trashOpen,
+    shortcutOpen,
+    templateOpen,
+    pdfOpen,
+    csvOpen,
+    fenbiOpen,
+    limitsDeck,
+    shortcuts,
+  ]);
 
   // 列表换了（切卡组、换搜索词）就清掉高亮与多选，避免指向不存在的卡片
   useEffect(() => {
@@ -967,6 +1406,8 @@ export default function App() {
 
   /** 恢复备份之后：整个库换了一份，选中项可能已经不存在，全部重来 */
   const handleRestored = useCallback(() => {
+    // 整库换掉了，撤销栈里的行 id 全部作废，留着只会撤出个错误结果
+    clearJournal();
     setSelected(null);
     setQuery("");
     setResults(null);
@@ -1078,12 +1519,25 @@ export default function App() {
   }
 
   if (session) {
+    /** 结束页举一反三：按标签新开一轮，不排除任何卡（新一轮本身从全库抽） */
+    const handleTagQuiz = (tag: string, count: number) =>
+      setSession({
+        mode: "mixed",
+        cardId: null,
+        stage: "review",
+        quiz: count,
+        quizTag: tag,
+        quizUnitLimit: count,
+      });
+
     if (session.stage === "consolidate") {
       return (
         <ConsolidateScreen
           deckId={selected}
           deckName={deckName}
           settings={consolidateCfg}
+          tags={tags}
+          onTagQuiz={handleTagQuiz}
           onExit={handleExitReview}
         />
       );
@@ -1096,7 +1550,12 @@ export default function App() {
         practiceCardId={session.cardId}
         quizCount={session.stage === "review" ? (session.quiz ?? null) : null}
         quizDeckIds={session.stage === "review" ? (session.quizDecks ?? null) : null}
+        quizTag={session.stage === "review" ? (session.quizTag ?? null) : null}
+        quizExcludeCardId={session.stage === "review" ? (session.quizExclude ?? null) : null}
+        quizUnitLimit={session.stage === "review" ? (session.quizUnitLimit ?? null) : null}
         autoConsolidate={consolidateCfg.auto_enter}
+        tags={tags}
+        onTagQuiz={handleTagQuiz}
         onConsolidate={() =>
           setSession((s) => (s ? { ...s, stage: "consolidate" } : s))
         }
@@ -1116,28 +1575,47 @@ export default function App() {
 
       <Sidebar
         decks={decks}
+        notetypes={notetypes}
         stats={stats}
         selectedId={selected}
         view={view}
         wrongCount={quota?.wrong_available ?? 0}
+        sprintCount={quota?.sprint_available ?? 0}
         open={navOpen}
         tags={tags}
         activeTag={filterTag}
         onSelect={handleSelect}
         onSelectWrong={handleSelectWrong}
+        onSelectSprint={handleSelectSprint}
         onStatClick={handleStatClick}
         onDeckRename={openRenameDeck}
         onSelectTag={handleSelectTag}
         onTagContext={(e, tag) => setMenu({ kind: "tag", x: e.clientX, y: e.clientY, tag })}
+        onCreateTag={handleCreateTag}
+        onReorderTag={handleReorderTag}
         onToggleCollapse={handleToggleCollapse}
         onCreateDeck={handleCreateDeck}
         onDeckContext={(e, deck) =>
           setMenu({ kind: "deck", x: e.clientX, y: e.clientY, deck })
         }
         onMoveDeck={handleMoveDeck}
+        onReorderDeck={handleReorderDeck}
+        batchMode={deckBatch !== null}
+        batchIds={deckBatch ?? EMPTY_DECK_SET}
+        onBatchChange={setDeckBatch}
+        onBatchCancel={() => setDeckBatch(null)}
+        onBatchDelete={handleDeckBatchDelete}
+        tagBatchMode={tagBatch !== null}
+        tagBatchIds={tagBatch ?? EMPTY_TAG_SET}
+        onTagBatchChange={setTagBatch}
+        onTagBatchCancel={() => setTagBatch(null)}
+        onTagBatchDelete={handleTagBatchDelete}
         onOpenBackup={() => setBackupOpen(true)}
         onOpenCsv={() => setCsvOpen(true)}
+        onOpenPdf={() => setPdfOpen(true)}
         onOpenReviewLog={() => setReviewLogOpen(true)}
+        onOpenShortcuts={() => setShortcutOpen(true)}
+        onOpenTemplates={() => setTemplateOpen(true)}
         onOpenTrash={() => setTrashOpen(true)}
         onClose={() => setNavOpen(false)}
       />
@@ -1215,6 +1693,7 @@ export default function App() {
         )}
         <CardList
           cards={view === "wrong" ? wrongCards : (results ?? cards)}
+          onUndoNotice={(text, isError) => (isError ? setError(text) : setHint(text))}
           deckName={deckName}
           notetypes={notetypes}
           loading={loading}
@@ -1243,6 +1722,8 @@ export default function App() {
           onFilterType={setFilterType}
           sort={cardSort}
           onSort={changeCardSort}
+          includeChildren={includeChildren}
+          onIncludeChildrenChange={changeIncludeChildren}
           tags={tags}
           searching={searching}
           quota={quota}
@@ -1297,6 +1778,25 @@ export default function App() {
       />
 
       <ReviewLogModal open={reviewLogOpen} onClose={() => setReviewLogOpen(false)} />
+      <ShortcutModal
+        open={shortcutOpen}
+        onClose={() => setShortcutOpen(false)}
+        onSaved={setShortcuts}
+      />
+      <TemplateEditorModal
+        open={templateOpen}
+        onClose={() => setTemplateOpen(false)}
+        onSaved={() => {
+          void refreshMeta();
+        }}
+      />
+      <PdfImportModal
+        open={pdfOpen}
+        onClose={() => setPdfOpen(false)}
+        onDone={() => {
+          void reloadAll().catch((e) => setError(String(e)));
+        }}
+      />
       <TrashModal
         open={trashOpen}
         onRestored={() => {
@@ -1319,6 +1819,10 @@ export default function App() {
           setBackupOpen(false);
           setCsvOpen(true);
         }}
+        onOpenFenbi={() => {
+          setBackupOpen(false);
+          setFenbiOpen(true);
+        }}
         onClose={() => setBackupOpen(false)}
       />
 
@@ -1331,6 +1835,8 @@ export default function App() {
         onImported={handleCsvImported}
         onClose={() => setCsvOpen(false)}
       />
+
+      <FenbiBridgeModal open={fenbiOpen} onClose={() => setFenbiOpen(false)} />
 
       <DeckLimitsModal
         deck={limitsDeck}

@@ -18,19 +18,24 @@ import { NodeSelection, Plugin, TextSelection, EditorState, type Command } from 
 import { Decoration, DecorationSet, EditorView, type ViewMutationRecord } from "prosemirror-view";
 import {
   Bold,
+  ClipboardPaste,
   Code2,
   ImagePlus,
   Italic,
   ListMinus,
   Palette,
+  Redo2,
   Sigma,
   SquarePen,
+  Strikethrough,
+  Subscript,
+  Superscript,
   Underline,
   Undo2,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { api } from "../api";
-import { ensureMediaUrl, uploadImage } from "../lib/media";
+import { ensureMediaUrl, readClipboardImage, uploadImage } from "../lib/media";
 import type { MarkName, OiRegion } from "../lib/content";
 import { detectIndentUnit, highlight, LANG_OPTIONS, resolveLang } from "../lib/highlight";
 import { texToSvgSafe } from "../lib/mathjax";
@@ -242,6 +247,23 @@ function dedentOnBrace(view: EditorView, from: number, to: number, text: string)
   tr.insertText(text, from - unit, to - unit);
   view.dispatch(tr);
   return true;
+}
+
+/**
+ * 文字样式的统一开关。
+ * 上标和下标互斥：开一个之前先摘掉另一个，否则同一段文字会同时带上两个。
+ */
+function toggleTextMark(view: EditorView, name: MarkName): boolean {
+  if (name === "sup" || name === "sub") {
+    const other = schema.marks[name === "sup" ? "sub" : "sup"];
+    const { from, to, empty } = view.state.selection;
+    view.dispatch(
+      empty
+        ? view.state.tr.removeStoredMark(other)
+        : view.state.tr.removeMark(from, to, other),
+    );
+  }
+  return toggleMark(schema.marks[name])(view.state, view.dispatch);
 }
 
 /**
@@ -1008,6 +1030,8 @@ export function FieldEditor({
   const [hintEdit, setHintEdit] = useState<{ pos: number; gid: number; value: string } | null>(null);
   const [tick, setTick] = useState(0);
   const [uploading, setUploading] = useState(false);
+  /** 读剪贴板截图：只在按下时读一次，和文件上传共用 uploading 的忙碌态 */
+  const [clipBusy, setClipBusy] = useState(false);
   /** 编辑器内右键菜单（挖空 / 公式 / 图片） */
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   /** 代码高亮配色是全局偏好，工具条这里只负责切 */
@@ -1102,6 +1126,33 @@ export function FieldEditor({
           cbRef.current.onSave();
           return true;
         }
+        // 普通段落：Tab 插 4 个空格（Shift+Tab 留给焦点切换，不拦）
+        if (
+          event.key === "Tab" &&
+          !event.shiftKey &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          _view.state.selection.$from.parent.type.name !== "code_block"
+        ) {
+          event.preventDefault();
+          _view.dispatch(_view.state.tr.insertText("    ").scrollIntoView());
+          return true;
+        }
+        // 行首空格偶尔会被 WebView 吞掉：显式补一个，缩进才看得见
+        if (
+          event.key === " " &&
+          !event.isComposing &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          _view.state.selection.empty &&
+          _view.state.selection.$from.parentOffset === 0
+        ) {
+          event.preventDefault();
+          _view.dispatch(_view.state.tr.insertText(" ").scrollIntoView());
+          return true;
+        }
         // 代码块：Tab / Shift+Tab 调缩进，回车对齐上一行，行首退格退一个缩进位。
         // 都只在代码块里生效——普通段落里拦 Tab 会让人按不出焦点
         if (_view.state.selection.$from.parent.type.name === "code_block") {
@@ -1124,7 +1175,23 @@ export function FieldEditor({
         const styleKey: Record<string, MarkName> = { b: "bold", i: "italic", u: "underline" };
         if ((event.ctrlKey || event.metaKey) && !event.shiftKey && styleKey[event.key.toLowerCase()]) {
           event.preventDefault();
-          toggleMark(schema.marks[styleKey[event.key.toLowerCase()]])(_view.state, _view.dispatch);
+          toggleTextMark(_view, styleKey[event.key.toLowerCase()]);
+          return true;
+        }
+        // 删除线 / 上标 / 下标
+        if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "s") {
+          event.preventDefault();
+          toggleTextMark(_view, "strike");
+          return true;
+        }
+        if ((event.ctrlKey || event.metaKey) && event.shiftKey && (event.key === "=" || event.key === "+")) {
+          event.preventDefault();
+          toggleTextMark(_view, "sup");
+          return true;
+        }
+        if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key === "=") {
+          event.preventDefault();
+          toggleTextMark(_view, "sub");
           return true;
         }
         // 挖空：与 Anki 一致，Ctrl+Shift+C 新开一组；Ctrl+Shift+X 沿用前一组
@@ -1265,7 +1332,11 @@ export function FieldEditor({
 
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || !doc || doc === lastDoc.current) return;
+    if (!view || !doc) return;
+    const prev = lastDoc.current;
+    // 有些调用方每次渲染都把 doc JSON 重新解析成新节点：这里比内容而不是比引用，
+    // 否则每敲一个字都会重建 EditorState，光标跳回开头
+    if (prev && (doc === prev || doc.eq(prev))) return;
     lastDoc.current = doc;
     view.updateState(EditorState.create({ doc, plugins }));
   }, [doc]);
@@ -1323,8 +1394,49 @@ export function FieldEditor({
   const applyMark = (name: MarkName) => {
     const v = viewRef.current;
     if (!v) return;
-    toggleMark(schema.marks[name])(v.state, v.dispatch);
+    toggleTextMark(v, name);
     v.focus();
+  };
+
+  /**
+   * 工具条按钮拿到焦点时，Ctrl+Z / Ctrl+Y 也归正文历史。
+   * 正文与输入框本来就各管各的撤销，这里只补「点在按钮上按快捷键像没反应」那段。
+   */
+  const handleChromeKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const key = e.key.toLowerCase();
+    const wantUndo = key === "z" && !e.shiftKey;
+    const wantRedo = (key === "z" && e.shiftKey) || key === "y";
+    if (!wantUndo && !wantRedo) return;
+    const target = e.target as HTMLElement | null;
+    if (!target?.closest(".tiku-toolbar")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const v = viewRef.current;
+    if (!v) return;
+    if (wantUndo) undo(v.state, v.dispatch);
+    else redo(v.state, v.dispatch);
+    v.focus();
+  };
+
+  /**
+   * 读剪贴板截图并插入光标处。走编辑器事务而不是外部替换 doc，
+   * 这样插入动作能进 history，紧接着 Ctrl+Z 可以撤回。
+   */
+  const pasteClipboardImage = async () => {
+    const v = viewRef.current;
+    if (!v || clipBusy) return;
+    setClipBusy(true);
+    try {
+      const asset = await readClipboardImage();
+      // 读剪贴板是异步的，期间弹窗可能已经关掉
+      const cur = viewRef.current;
+      if (cur) insertImage(cur, asset, "剪贴板图片");
+    } catch (e) {
+      cbRef.current.onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setClipBusy(false);
+    }
   };
 
   // 工具条与右键菜单共用同一批动作，避免「按钮里有、右键里没有」
@@ -1381,10 +1493,18 @@ export function FieldEditor({
         if (v) undo(v.state, v.dispatch);
       },
     },
+    {
+      label: "重做",
+      icon: <Redo2 size={13} strokeWidth={1.8} />,
+      onSelect: () => {
+        const v = viewRef.current;
+        if (v) redo(v.state, v.dispatch);
+      },
+    },
   ];
 
   return (
-    <div className={className}>
+    <div className={className} onKeyDown={handleChromeKeyDown}>
       <div className="tiku-toolbar">
         <button
           type="button"
@@ -1409,6 +1529,30 @@ export function FieldEditor({
           onClick={() => applyMark("underline")}
         >
           <Underline size={13} strokeWidth={2.1} />
+        </button>
+        <button
+          type="button"
+          title="删除线（Ctrl+Shift+S）"
+          className={markOn("strike") ? "is-active" : undefined}
+          onClick={() => applyMark("strike")}
+        >
+          <Strikethrough size={13} strokeWidth={2.1} />
+        </button>
+        <button
+          type="button"
+          title="上标（Ctrl+Shift+=）"
+          className={markOn("sup") ? "is-active" : undefined}
+          onClick={() => applyMark("sup")}
+        >
+          <Superscript size={13} strokeWidth={2.1} />
+        </button>
+        <button
+          type="button"
+          title="下标（Ctrl+=）"
+          className={markOn("sub") ? "is-active" : undefined}
+          onClick={() => applyMark("sub")}
+        >
+          <Subscript size={13} strokeWidth={2.1} />
         </button>
         <span className="mx-1 h-4 w-px bg-line" />
         <button
@@ -1438,6 +1582,14 @@ export function FieldEditor({
           onClick={() => fileInput.current?.click()}
         >
           <ImagePlus size={13} strokeWidth={1.9} />
+        </button>
+        <button
+          type="button"
+          title="读剪贴板截图（只在你按下时读一次；插入后可按 Ctrl+Z 撤回）"
+          disabled={clipBusy || uploading}
+          onClick={() => void pasteClipboardImage()}
+        >
+          <ClipboardPaste size={13} strokeWidth={1.9} />
         </button>
         <button
           type="button"
@@ -1488,15 +1640,33 @@ export function FieldEditor({
         )}
         <button
           type="button"
-          title="撤销"
+          title="撤销（Ctrl+Z）"
+          data-editor-undo
           onClick={() => {
             const v = viewRef.current;
-            if (v) undo(v.state, v.dispatch);
+            if (!v) return;
+            undo(v.state, v.dispatch);
+            v.focus();
           }}
         >
           <Undo2 size={13} strokeWidth={1.9} />
         </button>
-        {uploading && <span className="text-[11px] text-ink-faint">上传中…</span>}
+        <button
+          type="button"
+          title="重做（Ctrl+Y 或 Shift+Ctrl+Z）"
+          data-editor-redo
+          onClick={() => {
+            const v = viewRef.current;
+            if (!v) return;
+            redo(v.state, v.dispatch);
+            v.focus();
+          }}
+        >
+          <Redo2 size={13} strokeWidth={1.9} />
+        </button>
+        {(uploading || clipBusy) && (
+          <span className="text-[11px] text-ink-faint">{clipBusy ? "读取中…" : "上传中…"}</span>
+        )}
       </div>
 
       <div
@@ -1604,6 +1774,9 @@ export function FieldEditor({
           } else {
             insertMath(v, latex, display);
           }
+          // 改已有公式走的是 setNodeMarkup，不会像 insertMath 那样收尾聚焦；
+          // 不把焦点还给编辑器，紧接着按 Ctrl+Z 会落在按钮上，看起来像“撤销没反应”
+          v.focus();
         }}
       />
     </div>

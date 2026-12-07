@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { analysisOf, parseChoice, readConfig, splitOptions } from "./choice";
+import { markerToDoc } from "../editor/serialize";
+import { analysisOf, parseChoice, readConfig, shuffleOptions, splitOptions } from "./choice";
 
 describe("splitOptions：一行一个选项", () => {
   it("没写字母时按位置补 A/B/C", () => {
@@ -33,6 +34,30 @@ describe("splitOptions：一行一个选项", () => {
   it("超过 26 个用数字", () => {
     const raw = Array.from({ length: 27 }, (_, i) => `第${i}`).join("\n");
     expect(splitOptions(raw)[26].letter).toBe("27");
+  });
+
+  it("横排写在一行里的 A/B/C/D 也能拆开", () => {
+    const opts = splitOptions("A. 26875   B. 26996   C. 26843   D. 26834");
+    expect(opts.map((o) => o.letter)).toEqual(["A", "B", "C", "D"]);
+    expect(opts.map((o) => o.text)).toEqual(["26875", "26996", "26843", "26834"]);
+  });
+
+  it("全角分隔与全角空格同样能拆", () => {
+    const opts = splitOptions("A．甲　B．乙　C．丙");
+    expect(opts.map((o) => o.letter)).toEqual(["A", "B", "C"]);
+    expect(opts.map((o) => o.text)).toEqual(["甲", "乙", "丙"]);
+  });
+
+  it("横竖混排：每行里有几个就拆几个", () => {
+    const opts = splitOptions("A. 甲 B. 乙\nC. 丙 D. 丁");
+    expect(opts.map((o) => o.letter)).toEqual(["A", "B", "C", "D"]);
+    expect(opts.map((o) => o.text)).toEqual(["甲", "乙", "丙", "丁"]);
+  });
+
+  it("只有一个字母标记时不拆，避免正文被误伤", () => {
+    const opts = splitOptions("甲乙 A. 丙");
+    expect(opts).toHaveLength(1);
+    expect(opts[0].text).toBe("甲乙 A. 丙");
   });
 });
 
@@ -78,6 +103,12 @@ describe("parseChoice：答案", () => {
     expect(d.correct.size).toBe(0);
     expect(d.answerText).toBe("BAD");
   });
+
+  it("横排选项也能按字母标出正确项", () => {
+    const d = parseChoice({ 选项: "A. 甲 B. 乙 C. 丙", 答案: "B" });
+    expect(d.options.map((o) => o.text)).toEqual(["甲", "乙", "丙"]);
+    expect([...d.correct]).toEqual(["B"]);
+  });
 });
 
 describe("parseChoice：空字段", () => {
@@ -110,6 +141,13 @@ describe("doc 形态的字段值", () => {
     expect(d.options.map((o) => o.text)).toEqual(["甲", "乙"]);
     expect([...d.correct]).toEqual(["B"]);
   });
+
+  it("内存里的 PMNode 也能拆选项", () => {
+    // 附题在编辑器里刚改过、还没落库时，字段值就是 PMNode
+    const d = parseChoice({ 选项: markerToDoc("甲\n乙"), 答案: "B" });
+    expect(d.options.map((o) => o.text)).toEqual(["甲", "乙"]);
+    expect([...d.correct]).toEqual(["B"]);
+  });
 });
 
 describe("analysisOf / readConfig", () => {
@@ -118,13 +156,27 @@ describe("analysisOf / readConfig", () => {
     expect(analysisOf({})).toBe("");
   });
 
-  it("配置默认：字母开、解析单独成框", () => {
-    expect(readConfig(undefined)).toEqual({ letters: true, analysisInline: false });
-    expect(readConfig({})).toEqual({ letters: true, analysisInline: false });
+  it("配置默认：字母开、解析单独成框、不乱序", () => {
+    expect(readConfig(undefined)).toEqual({ letters: true, analysisInline: false, shuffle: false });
+    expect(readConfig({})).toEqual({ letters: true, analysisInline: false, shuffle: false });
   });
 
-  it("配置能关掉字母", () => {
+  it("配置能关掉字母、打开乱序", () => {
     expect(readConfig({ letters: false }).letters).toBe(false);
     expect(readConfig({ analysisInline: true }).analysisInline).toBe(true);
+    expect(readConfig({ shuffle: true }).shuffle).toBe(true);
+  });
+});
+
+describe("shuffleOptions", () => {
+  it("只改顺序，字母和文字仍然绑在一起", () => {
+    const opts = splitOptions("A. 甲\nB. 乙\nC. 丙\nD. 丁");
+    for (let round = 0; round < 20; round += 1) {
+      const shuffled = shuffleOptions(opts);
+      expect(shuffled).toHaveLength(opts.length);
+      expect(shuffled.map((o) => `${o.letter}:${o.text}`).sort()).toEqual(
+        opts.map((o) => `${o.letter}:${o.text}`).sort(),
+      );
+    }
   });
 });

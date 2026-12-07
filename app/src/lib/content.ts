@@ -14,7 +14,8 @@
  *                     可带宽度参数 `?w=百分比`（5~100），省略 = 原尺寸
  *   {{c1::文字}}       填空（cloze）组，可带提示：{{c1::文字::提示}}
  *   {{blank:3}}       复习正面里被遮住的填空（3 = 字数），见 `render_template`
- *   <b>…</b>          加粗，另有 <i>斜体</i> / <u>下划线</u>，可嵌套
+ *   <b>…</b>          加粗，另有 <i>斜体</i> / <u>下划线</u> /
+ *                     <s>删除线</s> / <sup>上标</sup> / <sub>下标</sub>，可嵌套
  *   \$                字面量美元符
  *
  * 为什么保留字符串这一层：模板渲染、列表预览、全文索引、导出都在 Rust 侧，
@@ -22,9 +23,16 @@
  */
 
 /** 文字样式。顺序即序列化时的规范顺序，保证往返稳定。 */
-export type MarkName = "bold" | "italic" | "underline";
+export type MarkName = "bold" | "italic" | "underline" | "strike" | "sup" | "sub";
 
-export const MARK_ORDER: MarkName[] = ["bold", "italic", "underline"];
+export const MARK_ORDER: MarkName[] = [
+  "bold",
+  "italic",
+  "underline",
+  "strike",
+  "sup",
+  "sub",
+];
 
 /** 标记写法 → mark 名。`<strong>` / `<em>` 也认，方便从别处粘进来的 HTML */
 const MARK_TAGS: Record<string, MarkName> = {
@@ -33,9 +41,14 @@ const MARK_TAGS: Record<string, MarkName> = {
   i: "italic",
   em: "italic",
   u: "underline",
+  s: "strike",
+  del: "strike",
+  strike: "strike",
+  sup: "sup",
+  sub: "sub",
 };
 
-const TAG_RE = /^<(\/?)(b|strong|i|em|u)>/;
+const TAG_RE = /^<(\/?)(strong|b|em|i|u|strike|del|s|sup|sub)>/;
 
 /** 图片上的一块遮罩（贴纸式挖空）。坐标是图片宽高的千分比，0~1000。 */
 export interface OiRegion {

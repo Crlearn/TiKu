@@ -1,11 +1,14 @@
 import { useEffect, useMemo } from "react";
 import { Pencil, Play, X } from "lucide-react";
-import { analysisOf, fieldToMarker, parseChoice, readConfig } from "../lib/choice";
+import { analysisOf, fieldToMarker, parseChoice, readConfig, shuffleOptions } from "../lib/choice";
 import { docToMarker, valueToDoc } from "../editor/serialize";
+import { readQuestions } from "../lib/knowledge";
+import { resolveShuffle, useShuffleScope } from "../lib/prefs";
 import type { CardSummary, NotetypeInfo } from "../types";
 import { AnalysisBlock } from "./AnalysisBlock";
 import { ChoiceView } from "./ChoiceView";
 import { ContentView } from "./ContentView";
+import { KnowledgeQuestions } from "./KnowledgeQuestions";
 
 interface Props {
   card: CardSummary | null;
@@ -22,6 +25,7 @@ const typeTone: Record<string, string> = {
   NOTE: "bg-[#f2f0ec] text-[#6f6a60]",
   CHOICE: "bg-[#f3eef7] text-[#6d5a80]",
   CLOZE: "bg-[#eef4f2] text-[#4c7a6f]",
+  KNOWLEDGE: "bg-[#f5f1e9] text-[#7c6a4f]",
 };
 
 /**
@@ -52,10 +56,19 @@ export function CardDetailModal({
   }, [card, notetypes]);
 
   // 选择题不按字段逐条列：题干、选项、答案、解析排成一张题的样子
-  const choice = useMemo(
-    () => (card && card.notetype_type === "CHOICE" ? parseChoice(card.fields) : null),
+  const cfg = useMemo(() => readConfig(card?.config), [card]);
+  const shufflePref = useShuffleScope();
+  const shuffleOn = resolveShuffle(shufflePref, cfg.shuffle, card?.deck_id);
+  const choice = useMemo(() => {
+    if (!card || card.notetype_type !== "CHOICE") return null;
+    const data = parseChoice(card.fields);
+    return shuffleOn ? { ...data, options: shuffleOptions(data.options) } : data;
+  }, [card, shuffleOn]);
+  const questions = useMemo(
+    () => (card?.notetype_type === "KNOWLEDGE" ? readQuestions(card.config) : []),
     [card],
   );
+  const analysis = useMemo(() => analysisOf(card?.fields), [card]);
 
   useEffect(() => {
     if (!card) return;
@@ -138,12 +151,12 @@ export function CardDetailModal({
                 options={choice.options}
                 answerText={choice.answerText}
                 correct={choice.correct}
-                letters={readConfig(card.config).letters}
+                letters={cfg.letters}
+                analysis={cfg.analysisInline ? analysis : ""}
               />
-              <AnalysisBlock
-                source={analysisOf(card.fields)}
-                inline={readConfig(card.config).analysisInline}
-              />
+              {!cfg.analysisInline && (
+                <AnalysisBlock source={analysis} inline={false} />
+              )}
             </div>
           ) : (
             <div className="grid gap-5">
@@ -157,6 +170,13 @@ export function CardDetailModal({
                   />
                 </section>
               ))}
+              <KnowledgeQuestions
+                questions={questions}
+                revealed
+                letters={cfg.letters}
+                analysisInline={cfg.analysisInline}
+                shuffle={shuffleOn}
+              />
             </div>
           )}
         </div>

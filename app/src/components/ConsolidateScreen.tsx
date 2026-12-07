@@ -1,17 +1,30 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { ArrowLeft, Check, Layers, RotateCcw } from "lucide-react";
 import { api } from "../api";
-import { analysisOf, parseChoice, readConfig } from "../lib/choice";
-import type { ConsolidateItem, ConsolidateSettings } from "../types";
+import { analysisOf, parseChoice, readConfig, shuffleOptions } from "../lib/choice";
+import { readQuestions } from "../lib/knowledge";
+import { resolveShuffle, useShuffleScope } from "../lib/prefs";
+import type { ConsolidateItem, ConsolidateSettings, TagStat } from "../types";
 import { AnalysisBlock } from "./AnalysisBlock";
 import { ChoiceView } from "./ChoiceView";
 import { ContentView } from "./ContentView";
+import { KnowledgeQuestions } from "./KnowledgeQuestions";
+import { TagQuizPicker } from "./TagQuizPicker";
+import { timedItemOf, TimeReport, type TimedItem } from "./TimeReport";
+import { TimerWidget } from "./TimerWidget";
+
+/** 正面只摆选项、不标答案；空集合交给 ChoiceView 表示「还没揭晓」 */
+const NO_CORRECT = new Set<string>();
 
 interface Props {
   /** null = 全库 */
   deckId: string | null;
   deckName: string | null;
   settings: ConsolidateSettings;
+  /** 全库标签目录，供结束页「举一反三」选考点 */
+  tags?: TagStat[];
+  /** 结束页选标签后按该标签新开一轮 */
+  onTagQuiz?: (tag: string, count: number) => void;
   onExit: () => void;
 }
 
@@ -20,6 +33,7 @@ const typeTone: Record<string, string> = {
   NOTE: "bg-[#f2f0ec] text-[#6f6a60]",
   CHOICE: "bg-[#f3eef7] text-[#6d5a80]",
   CLOZE: "bg-[#eef4f2] text-[#4c7a6f]",
+  KNOWLEDGE: "bg-[#f5f1e9] text-[#7c6a4f]",
 };
 
 /** 最多滚动 3 轮，防死循环（计划书 3.8 固定值） */
@@ -112,15 +126,32 @@ export function consolidateReducer(st: Session, a: Action): Session {
   };
 }
 
-export function ConsolidateScreen({ deckId, deckName, settings, onExit }: Props) {
+export function ConsolidateScreen({
+  deckId,
+  deckName,
+  settings,
+  tags = [],
+  onTagQuiz,
+  onExit,
+}: Props) {
   const [session, dispatch] = useReducer(consolidateReducer, EMPTY);
   const [loaded, setLoaded] = useState(false);
   const [revealed, setRevealed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [remaining, setRemaining] = useState(0);
+  /** 本轮每次作答的用时清单，巩固可能同一题滚多轮 */
+  const [timed, setTimed] = useState<TimedItem[]>([]);
+  /** 结束页举一反三：null = 不弹，数字 = 重开一轮抽几题 */
+  const [restartPicker, setRestartPicker] = useState<number | null>(null);
 
   const shownAt = useRef(Date.now());
+  /** 计时器与换题共用同一时刻，读数跟着题走 */
+  const [questionStart, setQuestionStart] = useState(() => Date.now());
+  const resetClock = useCallback(() => {
+    shownAt.current = Date.now();
+    setQuestionStart(shownAt.current);
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -131,7 +162,7 @@ export function ConsolidateScreen({ deckId, deckName, settings, onExit }: Props)
         dispatch({ type: "load", items });
         setRemaining(items.length);
         setLoaded(true);
-        shownAt.current = Date.now();
+        resetClock();
       } catch (e) {
         if (alive) {
           setError(String(e));
@@ -142,23 +173,31 @@ export function ConsolidateScreen({ deckId, deckName, settings, onExit }: Props)
     return () => {
       alive = false;
     };
-  }, [deckId]);
+  }, [deckId, resetClock]);
 
   const card = session.queue[0] ?? null;
   const total = session.roundSize;
 
   // 与复习页同一套：选择题读字段排选项，其它类型走模板串
-  const choice = useMemo(
-    () => (card && card.notetype_type === "CHOICE" ? parseChoice(card.fields) : null),
+  const cfg = useMemo(() => readConfig(card?.config), [card]);
+  const shufflePref = useShuffleScope();
+  const shuffleOn = resolveShuffle(shufflePref, cfg.shuffle, card?.deck_id);
+  const choice = useMemo(() => {
+    if (!card || card.notetype_type !== "CHOICE") return null;
+    const data = parseChoice(card.fields);
+    return shuffleOn ? { ...data, options: shuffleOptions(data.options) } : data;
+  }, [card, shuffleOn]);
+  const analysis = useMemo(() => analysisOf(card?.fields), [card]);
+  const knowledgeQuestions = useMemo(
+    () => (card?.notetype_type === "KNOWLEDGE" ? readQuestions(card.config) : []),
     [card],
   );
-  const cfg = useMemo(() => readConfig(card?.config), [card]);
-  const analysis = useMemo(() => analysisOf(card?.fields), [card]);
 
   const answer = useCallback(
     async (correct: boolean) => {
       if (!card || busy) return;
       setBusy(true);
+      const elapsed = Date.now() - shownAt.current;
       setRevealed(false);
       try {
         if (correct) {
@@ -177,14 +216,21 @@ export function ConsolidateScreen({ deckId, deckName, settings, onExit }: Props)
           require: settings.require_streak,
         });
         setRemaining((n) => (correct ? Math.max(0, n - 1) : n));
-        shownAt.current = Date.now();
+        const rec = timedItemOf(
+          card,
+          elapsed,
+          `${keyOf(card)}#${session.round}-${session.done}`,
+          session.round,
+        );
+        if (rec) setTimed((prev) => [...prev, rec]);
+        resetClock();
       } catch (e) {
         setError(String(e));
       } finally {
         setBusy(false);
       }
     },
-    [card, busy, settings.require_streak],
+    [card, busy, settings.require_streak, resetClock, session.round, session.done],
   );
 
   useEffect(() => {
@@ -261,6 +307,12 @@ export function ConsolidateScreen({ deckId, deckName, settings, onExit }: Props)
                   : `第 ${session.round} / ${MAX_ROUNDS} 轮 · 队里还剩 ${session.queue.length} 题`}
             </p>
           </div>
+          <TimerWidget
+            startedAt={questionStart}
+            active={loaded && !session.finished}
+            notetypeType={card?.notetype_type}
+            notetypeName={card?.notetype_name}
+          />
           <p className="shrink-0 text-[12px] tabular-nums text-ink-mid">
             {session.finished ? total : session.done + 1}
             <span className="text-ink-faint"> / {total}</span>
@@ -314,6 +366,33 @@ export function ConsolidateScreen({ deckId, deckName, settings, onExit }: Props)
               </div>
             )}
 
+            <TimeReport items={timed} scene={`错题巩固 · ${sceneName}`} />
+
+            {onTagQuiz && tags.length > 0 && (
+              <div className="mt-5 rounded-lg border border-line bg-surface px-4 py-3">
+                <p className="text-[12.5px] font-medium text-ink">举一反三</p>
+                <p className="mt-0.5 text-[11px] leading-snug text-ink-faint">
+                  选一个考点标签，抽同类题新开一轮
+                </p>
+                <div className="mt-2.5 flex gap-2">
+                  <button
+                    data-restart-tag-quiz="5"
+                    onClick={() => setRestartPicker(5)}
+                    className="flex-1 rounded-md border border-accent/35 py-1.5 text-[12px] text-accent transition hover:bg-accent-soft"
+                  >
+                    举一反三 5 题
+                  </button>
+                  <button
+                    data-restart-tag-quiz="10"
+                    onClick={() => setRestartPicker(10)}
+                    className="flex-1 rounded-md border border-accent/35 py-1.5 text-[12px] text-accent transition hover:bg-accent-soft"
+                  >
+                    举一反三 10 题
+                  </button>
+                </div>
+              </div>
+            )}
+
             <button
               onClick={onExit}
               className="mt-7 w-full rounded-md bg-ink py-2 text-[13px] text-paper transition hover:bg-ink-mid"
@@ -357,25 +436,41 @@ export function ConsolidateScreen({ deckId, deckName, settings, onExit }: Props)
                 placeholder="（空卡片）"
               />
 
+              <KnowledgeQuestions
+                questions={knowledgeQuestions}
+                revealed={revealed}
+                letters={cfg.letters}
+                analysisInline={cfg.analysisInline}
+                shuffle={shuffleOn}
+                className="mt-4"
+              />
+
+              {choice && (
+                <ChoiceView
+                  options={choice.options}
+                  answerText={revealed ? choice.answerText : ""}
+                  correct={revealed ? choice.correct : NO_CORRECT}
+                  letters={cfg.letters}
+                  analysis={revealed && cfg.analysisInline ? analysis : ""}
+                  className="mt-4 min-[900px]:text-[16.5px]"
+                />
+              )}
+
               {revealed && (
                 <>
-                  <div className="my-5 h-px bg-line" />
-                  {choice ? (
-                    <ChoiceView
-                      options={choice.options}
-                      answerText={choice.answerText}
-                      correct={choice.correct}
-                      letters={cfg.letters}
-                      className="min-[900px]:text-[16.5px]"
-                    />
-                  ) : (
-                    <ContentView
-                      source={card?.back}
-                      className="text-[15.5px] leading-[1.85] text-ink-mid min-[900px]:text-[16.5px]"
-                      placeholder="（这张卡没有背面内容）"
-                    />
+                  {choice || card?.notetype_type === "KNOWLEDGE" ? null : (
+                    <>
+                      <div className="my-5 h-px bg-line" />
+                      <ContentView
+                        source={card?.back}
+                        className="text-[15.5px] leading-[1.85] text-ink-mid min-[900px]:text-[16.5px]"
+                        placeholder="（这张卡没有背面内容）"
+                      />
+                    </>
                   )}
-                  <AnalysisBlock source={analysis} inline={cfg.analysisInline} />
+                  {!(choice && cfg.analysisInline) && (
+                    <AnalysisBlock source={analysis} inline={cfg.analysisInline} />
+                  )}
                 </>
               )}
             </div>
@@ -441,6 +536,19 @@ export function ConsolidateScreen({ deckId, deckName, settings, onExit }: Props)
             正在准备错题…
           </div>
         </div>
+      )}
+
+      {restartPicker !== null && (
+        <TagQuizPicker
+          title={`举一反三 · ${restartPicker} 题`}
+          hint="选一个考点标签，抽同类题新开一轮"
+          tags={tags.map((t) => ({ name: t.tag, count: t.count }))}
+          onPick={(t) => {
+            onTagQuiz?.(t, restartPicker);
+            setRestartPicker(null);
+          }}
+          onClose={() => setRestartPicker(null)}
+        />
       )}
     </div>
   );

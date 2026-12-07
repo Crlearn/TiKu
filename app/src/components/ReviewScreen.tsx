@@ -1,12 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Check, Layers, Undo2 } from "lucide-react";
+import { ArrowLeft, Check, GitBranch, Layers, Redo2, Undo2 } from "lucide-react";
 import { api } from "../api";
-import { analysisOf, parseChoice, readConfig } from "../lib/choice";
-import { setClozeStyle, useClozeStyle } from "../lib/prefs";
-import type { QueueItem, QueueMode, Rating } from "../types";
+import { analysisOf, parseChoice, readConfig, shuffleOptions } from "../lib/choice";
+import { readQuestions } from "../lib/knowledge";
+import { resolveShuffle, setClozeStyle, useClozeStyle, useShuffleScope } from "../lib/prefs";
+import { formatBinding, matchesBinding, readBindings } from "../lib/shortcuts";
+import type { QueueItem, QueueMode, Rating, TagStat } from "../types";
 import { AnalysisBlock } from "./AnalysisBlock";
 import { ChoiceView } from "./ChoiceView";
 import { ContentView, type BlankPlay } from "./ContentView";
+import { KnowledgeQuestions } from "./KnowledgeQuestions";
+import { TagQuizPicker } from "./TagQuizPicker";
+import { timedItemOf, TimeReport, type TimedItem } from "./TimeReport";
+import { TimerWidget } from "./TimerWidget";
+
+/** 正面只摆选项、不标答案；空集合交给 ChoiceView 表示「还没揭晓」 */
+const NO_CORRECT = new Set<string>();
 
 interface Props {
   /** null = 全库 */
@@ -19,30 +28,36 @@ interface Props {
   quizCount?: number | null;
   /** 测验的卡组范围（各含子组），null/空 = 全库；与 deckId 独立，可跨组组合 */
   quizDeckIds?: string[] | null;
+  /** 举一反三：按标签抽题，排除当前这张 */
+  quizTag?: string | null;
+  quizExcludeCardId?: string | null;
+  /** 举一反三按「实际出题数」截断（后端按卡抽会展开多单元） */
+  quizUnitLimit?: number | null;
   /** 本轮出完后是否自动进入错题巩固 */
   autoConsolidate?: boolean;
+  /** 全库标签目录，供结束页「举一反三」选考点 */
+  tags?: TagStat[];
+  /** 结束页选标签后按该标签新开一轮（题数由调用方定） */
+  onTagQuiz?: (tag: string, count: number) => void;
   /** 进入错题巩固（阶段二） */
   onConsolidate?: () => void;
   onExit: () => void;
 }
 
-const RATINGS: { key: Rating; label: string; keyHint: string; cls: string }[] = [
+const RATINGS: { key: Rating; label: string; cls: string }[] = [
   {
     key: "again",
     label: "重来",
-    keyHint: "1",
     cls: "border-accent/35 text-accent hover:bg-accent-soft",
   },
   {
     key: "hard",
     label: "模糊",
-    keyHint: "2",
     cls: "border-line text-ink-mid hover:bg-black/[0.035]",
   },
   {
     key: "good",
     label: "记住",
-    keyHint: "3",
     cls: "border-ink bg-ink text-paper hover:bg-ink-mid",
   },
 ];
@@ -52,7 +67,17 @@ const typeTone: Record<string, string> = {
   NOTE: "bg-[#f2f0ec] text-[#6f6a60]",
   CHOICE: "bg-[#f3eef7] text-[#6d5a80]",
   CLOZE: "bg-[#eef4f2] text-[#4c7a6f]",
+  KNOWLEDGE: "bg-[#f5f1e9] text-[#7c6a4f]",
 };
+
+/** 一次评分的现场：撤销与重做都要靠它把界面退回去 / 再推进一格 */
+interface GradeSnapshot {
+  cardId: string;
+  ord: number;
+  gid: number;
+  idx: number;
+  rating: Rating;
+}
 
 export function ReviewScreen({
   deckId,
@@ -61,10 +86,17 @@ export function ReviewScreen({
   practiceCardId = null,
   quizCount = null,
   quizDeckIds = null,
+  quizTag = null,
+  quizExcludeCardId = null,
+  quizUnitLimit = null,
   autoConsolidate = true,
+  tags = [],
+  onTagQuiz,
   onConsolidate,
   onExit,
 }: Props) {
+  /** 进入复习时读一次：设置弹窗不在复习页里，本轮内不会变 */
+  const keys = useMemo(() => readBindings(), []);
   const [queue, setQueue] = useState<QueueItem[] | null>(null);
   const [idx, setIdx] = useState(0);
   const [revealed, setRevealed] = useState(false);
@@ -79,24 +111,34 @@ export function ReviewScreen({
   const [openedRegions, setOpenedRegions] = useState<Set<number>>(() => new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** leech 自动暂停等非错误提示：跟 error 分开，不占整页出错视图 */
+  const [notice, setNotice] = useState<string | null>(null);
   const [tally, setTally] = useState({ again: 0, hard: 0, good: 0 });
+  /** 本轮每题用时；撤销会删掉对应条目，不写库 */
+  const [timed, setTimed] = useState<Record<string, TimedItem>>({});
   /**
    * 上一次评分的现场：撤销时要把进度条、计数、背面状态一起退回去。
    * 单槽——只支持「撤销最近一次」，连评两次后只能撤最后那次，与 Anki 一致。
    */
-  const [lastGrade, setLastGrade] = useState<{
-    cardId: string;
-    ord: number;
-    gid: number;
-    idx: number;
-    rating: Rating;
-  } | null>(null);
+  const [lastGrade, setLastGrade] = useState<GradeSnapshot | null>(null);
+  /** 刚撤销掉的那一次评分：Ctrl+Y / 重做按钮按同样的档位再评一次 */
+  const [undoneGrade, setUndoneGrade] = useState<GradeSnapshot | null>(null);
   /** 阶段二可出的错题数（本轮结束后再查一次，比进会话时的旧值准） */
   const [wrongLeft, setWrongLeft] = useState(0);
   /** 用户主动跳过巩固，本次会话不再自动跳转 */
   const [skipped, setSkipped] = useState(false);
+  /** 举一反三弹层：做题中选当前卡标签插队，结束页选全库标签重开一轮 */
+  const [inlinePicker, setInlinePicker] = useState(false);
+  /** null = 不弹；数字 = 重开一轮要抽的题数 */
+  const [restartPicker, setRestartPicker] = useState<number | null>(null);
 
   const shownAt = useRef(Date.now());
+  /** 计时器与评分共用同一道题的起点，避免两个读数对不上 */
+  const [questionStart, setQuestionStart] = useState(() => Date.now());
+  const resetClock = useCallback(() => {
+    shownAt.current = Date.now();
+    setQuestionStart(shownAt.current);
+  }, []);
   /** `grade` 的依赖里不含 idx，用 ref 取「评分发生在第几张」 */
   const idxRef = useRef(0);
   idxRef.current = idx;
@@ -108,12 +150,14 @@ export function ReviewScreen({
       try {
         const items = practiceCardId
           ? await api.practiceQueue(practiceCardId)
-          : quizCount
-            ? await api.quizQueue(quizDeckIds ?? (deckId ? [deckId] : null), quizCount)
-            : await api.reviewQueue(deckId, mode);
+          : quizTag
+            ? await api.tagQuizQueue(quizTag, quizExcludeCardId ?? "", quizCount ?? 20)
+            : quizCount
+              ? await api.quizQueue(quizDeckIds ?? (deckId ? [deckId] : null), quizCount)
+              : await api.reviewQueue(deckId, mode);
         if (!alive) return;
-        setQueue(items);
-        shownAt.current = Date.now();
+        setQueue(quizUnitLimit ? items.slice(0, quizUnitLimit) : items);
+        resetClock();
       } catch (e) {
         if (alive) setError(String(e));
       }
@@ -121,21 +165,28 @@ export function ReviewScreen({
     return () => {
       alive = false;
     };
-  }, [deckId, mode, practiceCardId, quizCount, quizDeckIds]);
+  }, [deckId, mode, practiceCardId, quizCount, quizDeckIds, quizTag, quizExcludeCardId, quizUnitLimit, resetClock]);
 
   const total = queue?.length ?? 0;
   const card = queue?.[idx] ?? null;
   const finished = queue !== null && (idx >= total || total === 0);
 
   // 选择题：选项与答案从字段结构里排，不走模板串（模板只管题干）
-  const choice = useMemo(
-    () => (card && card.notetype_type === "CHOICE" ? parseChoice(card.fields) : null),
-    [card],
-  );
   const cfg = useMemo(() => readConfig(card?.config), [card]);
+  const shufflePref = useShuffleScope();
+  const shuffleOn = resolveShuffle(shufflePref, cfg.shuffle, card?.deck_id);
+  const choice = useMemo(() => {
+    if (!card || card.notetype_type !== "CHOICE") return null;
+    const data = parseChoice(card.fields);
+    return shuffleOn ? { ...data, options: shuffleOptions(data.options) } : data;
+  }, [card, shuffleOn]);
   const analysis = useMemo(() => analysisOf(card?.fields), [card]);
   /** 填空卡两面只差被遮的那几处，翻面走「原地替换」而不是上下两段 */
   const isCloze = card?.notetype_type === "CLOZE";
+  const knowledgeQuestions = useMemo(
+    () => (card?.notetype_type === "KNOWLEDGE" ? readQuestions(card.config) : []),
+    [card],
+  );
 
   /** 当前复习组：只有它能在正面被单独揭开（文字空与图片遮罩同一套编号） */
   const activeGid = revealed ? 0 : (card?.cloze_gid ?? 0);
@@ -194,14 +245,19 @@ export function ReviewScreen({
       if (!card || busy) return;
       setBusy(true);
       const duration = Date.now() - shownAt.current;
+      const unitKey = `${card.card_id}:${card.template_ord}:${card.cloze_gid}`;
+      setNotice(null);
       try {
-        await api.gradeReview(
+        const out = await api.gradeReview(
           card.card_id,
           card.cloze_gid,
           rating,
           duration,
           card.template_ord,
         );
+        if (out.leech) {
+          setNotice("累计遗忘 8 次，这张卡已自动暂停；撤销评分不会自动取消暂停");
+        }
         // 记下现场，供 Ctrl+Z 撤销（单槽：只撤最近一次）
         setLastGrade({
           cardId: card.card_id,
@@ -210,19 +266,23 @@ export function ReviewScreen({
           idx: idxRef.current,
           rating,
         });
+        // 有了新动作，旧的「可重做」就作废——和通用编辑器的 redo 栈一致
+        setUndoneGrade(null);
         setTally((t) => ({ ...t, [rating]: t[rating] + 1 }));
+        const rec = timedItemOf(card, duration, unitKey);
+        if (rec) setTimed((prev) => ({ ...prev, [unitKey]: rec }));
         setIdx((i) => i + 1);
         setRevealed(false);
         setOpened(new Set());
         setOpenedRegions(new Set());
-        shownAt.current = Date.now();
+        resetClock();
       } catch (e) {
         setError(String(e));
       } finally {
         setBusy(false);
       }
     },
-    [card, busy],
+    [card, busy, resetClock],
   );
 
   /** 撤销最近一次评分：调度回滚由后端做，这里只把界面退回去 */
@@ -240,20 +300,102 @@ export function ReviewScreen({
         ...t,
         [lastGrade.rating]: Math.max(0, t[lastGrade.rating] - 1),
       }));
+      setTimed((prev) => {
+        const next = { ...prev };
+        delete next[`${lastGrade.cardId}:${lastGrade.ord}:${lastGrade.gid}`];
+        return next;
+      });
       setIdx(lastGrade.idx);
       // 回到「刚看完背面」的状态，可以直接重评；不回到正面再点一次
       setRevealed(true);
       setOpened(new Set());
       setOpenedRegions(new Set());
+      // 留着这一步，Ctrl+Y 可以原样再评一次
+      setUndoneGrade(lastGrade);
       setLastGrade(null);
       setError(null);
-      shownAt.current = Date.now();
+      resetClock();
     } catch (e) {
       setError(String(e));
     } finally {
       setBusy(false);
     }
-  }, [lastGrade, busy]);
+  }, [lastGrade, busy, resetClock]);
+
+  /**
+   * 重做刚撤销的评分：按同一档位重新评一次。
+   * 撤销已把调度回写原值，重评算出来的间隔与原来一致；这里只把界面再推进一格。
+   */
+  const redo = useCallback(async () => {
+    if (!undoneGrade || busy) return;
+      setBusy(true);
+      setNotice(null);
+      const redoDuration = Date.now() - shownAt.current;
+      const redoKey = `${undoneGrade.cardId}:${undoneGrade.ord}:${undoneGrade.gid}`;
+      try {
+        const out = await api.gradeReview(
+          undoneGrade.cardId,
+        undoneGrade.gid,
+        undoneGrade.rating,
+        0,
+        undoneGrade.ord,
+      );
+      if (out.leech) {
+        setNotice("累计遗忘 8 次，这张卡已自动暂停；撤销评分不会自动取消暂停");
+      }
+      setTally((t) => ({ ...t, [undoneGrade.rating]: t[undoneGrade.rating] + 1 }));
+      const redoRec = timedItemOf(queue?.[undoneGrade.idx], redoDuration, redoKey);
+      if (redoRec) setTimed((prev) => ({ ...prev, [redoKey]: redoRec }));
+      setIdx(undoneGrade.idx + 1);
+      setRevealed(false);
+      setOpened(new Set());
+      setOpenedRegions(new Set());
+      // 重做之后又变成「可撤销」，Ctrl+Z / Ctrl+Y 可以来回切
+      setLastGrade({ ...undoneGrade });
+      setUndoneGrade(null);
+      setError(null);
+      resetClock();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [undoneGrade, busy, resetClock, queue]);
+
+  /**
+   * 做题中举一反三：按选中的标签从全库抽 3 题，插到当前这张之后。
+   * 只插队列、不评分不动调度，进度分母随之变大；插进来的题正常评分。
+   */
+  const addInlineQuiz = useCallback(
+    async (tag: string) => {
+      setInlinePicker(false);
+      if (!card || busy) return;
+      setBusy(true);
+      setNotice(null);
+      try {
+        // 后端按「卡」抽样，但一张卡可能展开多个复习单元（填空多组/多模板），
+        // 这里按用户口径截断到 3 个实际出题单元。
+        const items = (await api.tagQuizQueue(tag, card.card_id, 3)).slice(0, 3);
+        if (!items.length) {
+          setNotice(`#${tag} 下没有可练的题（排除当前这张后）`);
+          return;
+        }
+        setQueue((prev) => {
+          if (!prev) return prev;
+          const at = idxRef.current + 1;
+          const next = [...prev];
+          next.splice(at, 0, ...items);
+          return next;
+        });
+        setNotice(`已加入 ${items.length} 道「#${tag}」同类题，接着这轮练`);
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [card, busy],
+  );
 
   // 本轮出完后再查一次错题量：阶段一里评「重来」会让它变大
   useEffect(() => {
@@ -287,18 +429,34 @@ export function ReviewScreen({
         return;
       }
       // 撤销放在 finished 之前：最后一张评错了也要能退回来
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      if (matchesBinding(e, keys.undo)) {
         e.preventDefault();
         void undo();
         return;
       }
+      // 重做与全局一致：Ctrl+Y 或 Ctrl+Shift+Z，只对刚撤销的那一次评分有效
+      const redoKey = e.key.toLowerCase();
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        ((redoKey === "z" && e.shiftKey) || redoKey === "y")
+      ) {
+        e.preventDefault();
+        void redo();
+        return;
+      }
       if (finished || !card) return;
-      if (e.key === " " || e.key === "Enter") {
+      if (matchesBinding(e, keys.reveal) || e.key === "Enter") {
         e.preventDefault();
         if (!revealed) setRevealed(true);
         return;
       }
-      const hit = RATINGS.find((r) => r.keyHint === e.key);
+      const hit = RATINGS.find(
+        (r) =>
+          (r.key === "again" && matchesBinding(e, keys.again)) ||
+          (r.key === "hard" && matchesBinding(e, keys.hard)) ||
+          (r.key === "good" && matchesBinding(e, keys.good)),
+      );
       if (hit) {
         e.preventDefault();
         if (!revealed) setRevealed(true);
@@ -307,7 +465,7 @@ export function ReviewScreen({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [card, revealed, finished, grade, onExit, undo]);
+  }, [card, revealed, finished, grade, onExit, undo, redo, keys]);
 
   const progress = total > 0 ? Math.min(1, idx / total) : 0;
   const isQuiz = !practiceCardId && !!quizCount;
@@ -318,16 +476,18 @@ export function ReviewScreen({
   );
   /** 测验范围的真实描述：可能是多组组合，不一定等于当前浏览的卡组 */
   const quizScope = isQuiz
-    ? quizDeckIds && quizDeckIds.length
-      ? quizDeckIds.length === 1 && quizDeckIds[0] === deckId
-        ? (deckName ?? "卡组")
-        : `${quizDeckIds.length} 个卡组`
-      : "全部卡片"
+    ? quizTag
+      ? `#${quizTag}`
+      : quizDeckIds && quizDeckIds.length
+        ? quizDeckIds.length === 1 && quizDeckIds[0] === deckId
+          ? (deckName ?? "卡组")
+          : `${quizDeckIds.length} 个卡组`
+        : "全部卡片"
     : null;
   const sceneName = practiceCardId
     ? "立即练习"
     : isQuiz
-      ? `随机测验 · ${quizScope}`
+      ? `${quizTag ? "举一反三" : "随机测验"} · ${quizScope}`
       : (deckName ?? "全部卡片");
 
   if (error) {
@@ -378,6 +538,23 @@ export function ReviewScreen({
           >
             {clozeStyle === "underline" ? "遮挡：留白" : "遮挡：[…]"}
           </button>
+          {!finished && card && card.tags.length > 0 && (
+            <button
+              data-inline-tag-quiz
+              onClick={() => setInlinePicker(true)}
+              title="举一反三：按这张卡的标签抽 3 道同类题，插到后面接着练"
+              className="flex shrink-0 items-center gap-1 rounded border border-line px-2 py-1 text-[11px] text-ink-soft transition hover:border-accent/40 hover:text-accent"
+            >
+              <GitBranch size={12} strokeWidth={1.8} />
+              举一反三
+            </button>
+          )}
+          <TimerWidget
+            startedAt={questionStart}
+            active={queue !== null && !finished}
+            notetypeType={card?.notetype_type}
+            notetypeName={card?.notetype_name}
+          />
           <p className="shrink-0 text-[12px] tabular-nums text-ink-mid">
             {finished ? total : idx + 1}
             <span className="text-ink-faint"> / {total}</span>
@@ -390,6 +567,12 @@ export function ReviewScreen({
           />
         </div>
       </header>
+
+      {notice && (
+        <div className="shrink-0 border-b border-accent/20 bg-accent-soft px-4 py-2 text-[12px] leading-relaxed text-accent min-[900px]:px-6">
+          {notice}
+        </div>
+      )}
 
       {/* 主体 */}
       {finished ? (
@@ -446,6 +629,8 @@ export function ReviewScreen({
               </div>
             )}
 
+            <TimeReport items={Object.values(timed)} scene={sceneName} />
+
             {/* 最后一张评错了也得能救：结束页这里给一个显式入口 */}
             {lastGrade && total > 0 && (
               <button
@@ -456,6 +641,19 @@ export function ReviewScreen({
               >
                 <Undo2 size={12} strokeWidth={1.8} />
                 撤销最后一次评分（{RATINGS.find((r) => r.key === lastGrade.rating)?.label}）
+              </button>
+            )}
+
+            {undoneGrade && total > 0 && (
+              <button
+                onClick={() => void redo()}
+                disabled={busy}
+                data-redo-grade
+                title="重做刚才撤销的评分（Ctrl+Y）"
+                className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-line py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.035] disabled:opacity-50"
+              >
+                <Redo2 size={12} strokeWidth={1.8} />
+                重做刚才撤销的评分（{RATINGS.find((r) => r.key === undoneGrade.rating)?.label}）
               </button>
             )}
 
@@ -484,6 +682,31 @@ export function ReviewScreen({
                       跳过
                     </button>
                   )}
+                </div>
+              </div>
+            )}
+
+            {onTagQuiz && tags.length > 0 && (
+              <div className="mt-5 rounded-lg border border-line bg-surface px-4 py-3">
+                <p className="text-[12.5px] font-medium text-ink">举一反三</p>
+                <p className="mt-0.5 text-[11px] leading-snug text-ink-faint">
+                  选一个考点标签，抽同类题新开一轮
+                </p>
+                <div className="mt-2.5 flex gap-2">
+                  <button
+                    data-restart-tag-quiz="5"
+                    onClick={() => setRestartPicker(5)}
+                    className="flex-1 rounded-md border border-accent/35 py-1.5 text-[12px] text-accent transition hover:bg-accent-soft"
+                  >
+                    举一反三 5 题
+                  </button>
+                  <button
+                    data-restart-tag-quiz="10"
+                    onClick={() => setRestartPicker(10)}
+                    className="flex-1 rounded-md border border-accent/35 py-1.5 text-[12px] text-accent transition hover:bg-accent-soft"
+                  >
+                    举一反三 10 题
+                  </button>
                 </div>
               </div>
             )}
@@ -549,20 +772,29 @@ export function ReviewScreen({
                 placeholder="（空卡片）"
               />
 
+              <KnowledgeQuestions
+                questions={knowledgeQuestions}
+                revealed={revealed}
+                letters={cfg.letters}
+                analysisInline={cfg.analysisInline}
+                shuffle={shuffleOn}
+                className="mt-4"
+              />
+
+              {choice && (
+                <ChoiceView
+                  options={choice.options}
+                  answerText={revealed ? choice.answerText : ""}
+                  correct={revealed ? choice.correct : NO_CORRECT}
+                  letters={cfg.letters}
+                  analysis={revealed && cfg.analysisInline ? analysis : ""}
+                  className="mt-4 min-[900px]:text-[16.5px]"
+                />
+              )}
+
               {revealed && (
                 <>
-                  {choice ? (
-                    <>
-                      <div className="my-5 h-px bg-line" />
-                      <ChoiceView
-                        options={choice.options}
-                        answerText={choice.answerText}
-                        correct={choice.correct}
-                        letters={cfg.letters}
-                        className="min-[900px]:text-[16.5px]"
-                      />
-                    </>
-                  ) : isCloze ? null : (
+                  {isCloze || choice || card?.notetype_type === "KNOWLEDGE" ? null : (
                     <>
                       <div className="my-5 h-px bg-line" />
                       <ContentView
@@ -572,7 +804,9 @@ export function ReviewScreen({
                       />
                     </>
                   )}
-                  <AnalysisBlock source={analysis} inline={cfg.analysisInline} />
+                  {!(choice && cfg.analysisInline) && (
+                    <AnalysisBlock source={analysis} inline={cfg.analysisInline} />
+                  )}
                 </>
               )}
             </div>
@@ -597,6 +831,7 @@ export function ReviewScreen({
             {!revealed ? (
               <button
                 onClick={() => setRevealed(true)}
+                title={`快捷键：${formatBinding(keys.reveal)}`}
                 className="w-full rounded-md bg-ink py-2.5 text-[13px] text-paper transition hover:bg-ink-mid"
               >
                 {isCloze ? "查看答案" : "显示答案"}
@@ -615,6 +850,9 @@ export function ReviewScreen({
                       key={r.key}
                       disabled={busy}
                       onClick={() => void grade(r.key)}
+                      title={`快捷键：${formatBinding(
+                        r.key === "again" ? keys.again : r.key === "hard" ? keys.hard : keys.good,
+                      )}`}
                       className={`rounded-md border py-2 transition disabled:opacity-50 ${r.cls}`}
                     >
                       <span className="block text-[13px] font-medium">{r.label}</span>
@@ -638,8 +876,22 @@ export function ReviewScreen({
               </button>
             )}
 
+            {undoneGrade && (
+              <button
+                onClick={() => void redo()}
+                disabled={busy}
+                data-redo-grade
+                title="重做刚才撤销的评分（Ctrl+Y）"
+                className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-line py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.035] disabled:opacity-50"
+              >
+                <Redo2 size={12} strokeWidth={1.8} />
+                重做刚才撤销的评分（{RATINGS.find((r) => r.key === undoneGrade.rating)?.label}）
+              </button>
+            )}
+
             <p className="mt-2 text-center text-[11px] text-ink-faint">
-              1 重来 · 2 模糊 · 3 记住 · Ctrl+Z 撤销 · Esc 退出
+              {formatBinding(keys.again)} 重来 · {formatBinding(keys.hard)} 模糊 ·{" "}
+              {formatBinding(keys.good)} 记住 · {formatBinding(keys.undo)} 撤销 · Ctrl+Y 重做 · Esc 退出
             </p>
           </div>
         </footer>
@@ -652,6 +904,28 @@ export function ReviewScreen({
             正在准备队列…
           </div>
         </div>
+      )}
+
+      {inlinePicker && card && (
+        <TagQuizPicker
+          title={`举一反三 · #${card.tags[0] ?? ""}`}
+          hint="选这张卡的一个标签，抽 3 道同类题插到后面"
+          tags={card.tags.map((t) => ({ name: t }))}
+          onPick={(t) => void addInlineQuiz(t)}
+          onClose={() => setInlinePicker(false)}
+        />
+      )}
+      {restartPicker !== null && (
+        <TagQuizPicker
+          title={`举一反三 · ${restartPicker} 题`}
+          hint="选一个考点标签，抽同类题新开一轮"
+          tags={tags.map((t) => ({ name: t.tag, count: t.count }))}
+          onPick={(t) => {
+            onTagQuiz?.(t, restartPicker);
+            setRestartPicker(null);
+          }}
+          onClose={() => setRestartPicker(null)}
+        />
       )}
     </div>
   );

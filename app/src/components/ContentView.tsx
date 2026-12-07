@@ -252,7 +252,7 @@ function MediaImage({
   );
 }
 
-/** 加粗 / 斜体 / 下划线：按 mark 顺序套成嵌套标签 */
+/** 加粗 / 斜体 / 下划线 / 删除线 / 上标 / 下标：按 mark 顺序套成嵌套标签 */
 function Marked({ text, marks }: { text: string; marks?: MarkName[] }) {
   if (!text) return null;
   if (!marks?.length) return <>{text}</>;
@@ -260,7 +260,10 @@ function Marked({ text, marks }: { text: string; marks?: MarkName[] }) {
   for (const m of marks) {
     if (m === "bold") node = <strong>{node}</strong>;
     else if (m === "italic") node = <em>{node}</em>;
-    else node = <u>{node}</u>;
+    else if (m === "underline") node = <u>{node}</u>;
+    else if (m === "strike") node = <s>{node}</s>;
+    else if (m === "sup") node = <sup>{node}</sup>;
+    else node = <sub>{node}</sub>;
   }
   return <>{node}</>;
 }

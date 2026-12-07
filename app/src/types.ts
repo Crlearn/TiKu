@@ -8,7 +8,10 @@ export interface DeckNode {
   daily_new_limit: number | null;
   daily_review_limit: number | null;
   collapsed: boolean;
+  /** 直属卡片数 */
   card_count: number;
+  /** 含所有后代卡组的卡片总数 */
+  total_card_count: number;
 }
 
 export interface CardSummary {
@@ -38,10 +41,23 @@ export interface NotetypeInfo {
   templates: { name: string; front: string; back: string }[];
 }
 
+export interface TemplatePreview {
+  front: string;
+  back: string;
+  warnings: string[];
+  /** real = 用最近一张真卡；placeholder = 库里还没有这种题型的卡 */
+  sample: string;
+}
+
 /** 全库标签清单里的一项 */
 export interface TagStat {
+  /** tag 表主键，改色 / 拖排序按它定位 */
+  id: string;
   tag: string;
-  /** 用了这个标签的卡片数 */
+  /** 空串 = 用默认色 */
+  color: string;
+  sortKey: string;
+  /** 用了这个标签的卡片数，空标签为 0 */
   count: number;
 }
 
@@ -60,7 +76,7 @@ export interface DeckStats {
   new_cards: number;
 }
 
-export type QueueMode = "new" | "review" | "mixed";
+export type QueueMode = "new" | "review" | "mixed" | "sprint";
 export type Rating = "again" | "hard" | "good";
 
 /** 今日限额与进度 */
@@ -75,6 +91,8 @@ export interface ReviewQuota {
   review_available: number;
   /** 卡组子树内 wrong_count > 0 的复习单元数 */
   wrong_available: number;
+  /** 近 7 天出过错、且还没消化干净的单元数（冲刺模式） */
+  sprint_available: number;
   /** 连续打卡天数（含今天；今天没学时按昨天算，中间断签归 0） */
   study_streak: number;
   /** 累计学习天数：有评分的不同本地日期数，只增不减 */
@@ -135,6 +153,8 @@ export interface GradeOutcome {
   repetitions: number;
   lapses: number;
   wrong_count: number;
+  /** 这次评分跨过 leech 阈值并自动暂停了单元 */
+  leech: boolean;
   next: GradePreview;
 }
 
@@ -251,24 +271,34 @@ export interface TrashItems {
   cards: TrashCard[];
 }
 
-/** 历史复习记录一行 */
+/**
+ * 历史复习记录一行。
+ *
+ * 后端 `HistoryEntry` 带 `serde(rename_all = "camelCase")`，所以线上字段是驼峰——
+ * 这里如果按蛇形写，`reviewed_at` 取到的是 undefined，界面上就是 NaN-NaN-NaN。
+ */
 export interface ReviewLogEntry {
   id: string;
-  card_id: string;
-  cloze_gid: number;
+  cardId: string;
+  clozeGid: number;
   /** 题干纯文本预览 */
   question: string;
   rating: Rating;
-  state_before: string;
-  state_after: string;
-  interval_before: number;
-  interval_after: number;
+  stateBefore: string;
+  stateAfter: string;
+  intervalBefore: number;
+  intervalAfter: number;
   duration: number;
   /** 毫秒时间戳 */
-  reviewed_at: number;
+  reviewedAt: number;
 }
 
 /** 某一天的复习效率（按本地日期聚合） */
+export interface DueForecastPoint {
+  date: string;
+  count: number;
+}
+
 export interface EfficiencyPoint {
   date: string;
   reviews: number;
@@ -276,6 +306,19 @@ export interface EfficiencyPoint {
   retention: number;
   avgDurationMs: number;
   avgIntervalGain: number;
+}
+
+/** 公考模块统计的一行：模块 = 一级卡组，子卡组自动汇总 */
+export interface ModuleStat {
+  deckId: string;
+  name: string;
+  cards: number;
+  units: number;
+  reviews: number;
+  /** 0..100，时间范围内非「重来」占比 */
+  retention: number;
+  wrong: number;
+  due: number;
 }
 
 /** 后端导出进度事件 */
@@ -340,13 +383,14 @@ export interface UploadResult {
  * 百度网盘登录态。`authorized` 只表示「本地有 token」，
  * token 过期会在下一次真实请求时自动刷新，所以不用前端判断。
  */
+/** 百度登录态。后端 `BaiduStatus` 是 camelCase 序列化的 */
 export interface BaiduStatus {
   authorized: boolean;
   nickname: string;
-  quota_used: number;
-  quota_total: number;
+  quotaUsed: number;
+  quotaTotal: number;
   /** 远端目录，第三方应用只能是 `/apps/<应用名>/...` */
-  remote_dir: string;
+  remoteDir: string;
 }
 
 /** 限额生效值与它的来历：自己设的 / 从某个上级继承 / 全局默认 */
@@ -500,11 +544,23 @@ export interface ImportPlan {
   notes: string[];
 }
 
+export interface ImportReportItem {
+  /** 源文件里的顺序，从 1 起 */
+  seq: number;
+  /** added / skipped */
+  status: string;
+  deck: string;
+  preview: string;
+  reason: string;
+}
+
 export interface ImportReport {
   cardsAdded: number;
   cardsSkipped: number;
   decksCreated: number;
   notetypesCreated: number;
+  /** 逐条结果，导出 txt 时由后端格式化 */
+  items: ImportReportItem[];
   /** 引用了但本机没有的图片 id（Anki 来源是文件名） */
   missingMedia: string[];
   /** 这次实际落盘 / 复用本地同内容文件的媒体数 */
@@ -515,6 +571,81 @@ export interface ImportReport {
 export interface ImportOutcome {
   plan: ImportPlan;
   report: ImportReport;
+}
+
+// ---------------- MinerU Markdown 导入 ----------------
+
+export interface PdfQuestionPreview {
+  no: number;
+  kind: string;
+  stem: string;
+  options: string[];
+  answer: string;
+  analysis: string;
+  lowConfidence: boolean;
+}
+
+export interface PdfPlan {
+  path: string;
+  total: number;
+  choice: number;
+  cloze: number;
+  qa: number;
+  noAnswer: number;
+  skipped: number;
+  images: number;
+  preview: PdfQuestionPreview[];
+  import: ImportOutcome;
+}
+
+// ---------------- 按卡合并同步（P1-12） ----------------
+
+export interface SyncTableStat {
+  table: string;
+  add: number;
+  update: number;
+  skip: number;
+}
+
+export interface SyncVersionToken {
+  deviceId: string;
+  schemaVersion: number;
+  appVersion: string;
+  lamport: number;
+}
+
+export interface SyncHandshake {
+  ok: boolean;
+  local: SyncVersionToken;
+  remote: SyncVersionToken | null;
+  reason: string;
+}
+
+export interface SyncMergePlan {
+  path: string;
+  fromDevice: string;
+  fromLamport: number;
+  tables: SyncTableStat[];
+  conflicts: number;
+  problems: string[];
+}
+
+export interface SyncMergeResult {
+  plan: SyncMergePlan;
+  loserDir: string | null;
+  applied: number;
+}
+
+/** `.apkg` 导出结果（Anki 旧版格式包，落在备份目录的 导出/ 下） */
+export interface ApkgExportResult {
+  path: string;
+  bytes: number;
+  /** 导出的卡片数 */
+  cards: number;
+  /** 打进包里的媒体文件数 */
+  media: number;
+  /** 引用了但磁盘上找不到的图片 id */
+  missingMedia: string[];
 }
 
 // ---------------- CSV 手工映射导入 ----------------
@@ -550,4 +681,22 @@ export interface CsvMapping {
   columns: CsvRole[];
   defaultDeck: string | null;
   defaultNotetype: string | null;
+}
+
+// ---------------- 粉笔网页版桥接 ----------------
+
+export interface FenbiBridgeStatus {
+  enabled: boolean;
+  port: number;
+  token: string;
+  /** 监听线程是否真的起来了（端口被占用时为 false） */
+  running: boolean;
+  lastError: string | null;
+}
+
+export interface FenbiBridgeConfig {
+  enabled: boolean;
+  port: number;
+  /** 留空 = 沿用现有令牌（没有就自动生成） */
+  token?: string;
 }

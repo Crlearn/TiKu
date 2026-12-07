@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   Archive,
   Cloud,
@@ -36,6 +37,7 @@ import type {
   NotetypeInfo,
   ImportOutcome,
   SyncDir,
+  SyncMergePlan,
   TagStat,
   TikuPackEntry,
   TikuPackInfo,
@@ -58,10 +60,12 @@ interface Props {
   onRestored?: () => void;
   /** 跳到 CSV 导入向导。CSV 要逐列映射，跟这里的「选文件 → 执行」不是一回事 */
   onOpenCsv?: () => void;
+  /** 打开粉笔网页版收题的桥接设置 */
+  onOpenFenbi?: () => void;
   onClose: () => void;
 }
 
-type Notice = { kind: "ok" | "err"; text: string } | null;
+type Notice = { kind: "ok" | "err" | "warn"; text: string } | null;
 
 /**
  * 数据面板：备份（整库快照）/ 导出（CSV、JSON）。
@@ -80,16 +84,23 @@ export function BackupModal({
   onChange,
   onRestored,
   onOpenCsv,
+  onOpenFenbi,
   onClose,
 }: Props) {
   /** 实际生效的目录：留空时用后端默认的 `<data>/backups` */
   const [resolved, setResolved] = useState("");
   const [backups, setBackups] = useState<BackupEntry[]>([]);
   const [syncDirs, setSyncDirs] = useState<SyncDir[]>([]);
-  const [busy, setBusy] = useState<"" | "backup" | "csv" | "json" | "restore">("");
+  const [busy, setBusy] = useState<"" | "backup" | "csv" | "json" | "apkg" | "restore">("");
   const [notice, setNotice] = useState<Notice>(null);
   /** 点了「恢复」正在等二次确认的那一份备份 */
   const [confirmPath, setConfirmPath] = useState<string | null>(null);
+
+  /** 按卡合并同步：选一个 .tiku 包，预检差异后合并 */
+  const [syncPack, setSyncPack] = useState("");
+  const [syncPlan, setSyncPlan] = useState<SyncMergePlan | null>(null);
+  const [syncBusy, setSyncBusy] = useState<"" | "inspect" | "apply">("");
+  const [syncNotice, setSyncNotice] = useState<Notice>(null);
 
   /** `.tiku` 题库包：目录里已有的包、正在做的事、检查结果 */
   const [packs, setPacks] = useState<TikuPackEntry[]>([]);
@@ -222,13 +233,18 @@ export function BackupModal({
     void (async () => {
       try {
         const cfg = await api.cloudConfig();
-        if (!alive || !cfg) return;
-        setCloud({
-          url: cfg.url ?? "",
-          username: cfg.username ?? "",
-          password: cfg.password ?? "",
-          remote_dir: cfg.remote_dir || "TiKu",
-        });
+        // 只配了百度、没配 WebDAV 时 cfg 是 null，这里**不能 return**：
+        // 一 return 下面的百度状态就读不到，界面永远显示「打开百度授权页」，
+        // 用户明明登录过却每次都要重填授权码。
+        if (!alive) return;
+        if (cfg) {
+          setCloud({
+            url: cfg.url ?? "",
+            username: cfg.username ?? "",
+            password: cfg.password ?? "",
+            remote_dir: cfg.remote_dir || "TiKu",
+          });
+        }
       } catch {
         /* 没有配置就是空的，不算错误 */
       }
@@ -449,7 +465,7 @@ export function BackupModal({
     } catch {
       /* 删 token 失败也照常刷新界面 */
     }
-    setBaidu({ authorized: false, nickname: "", quota_used: 0, quota_total: 0, remote_dir: "" });
+    setBaidu({ authorized: false, nickname: "", quotaUsed: 0, quotaTotal: 0, remoteDir: "" });
     setCloudFiles([]);
     setCloudMsg(null);
   }, []);
@@ -458,7 +474,7 @@ export function BackupModal({
   const saveBaiduDir = useCallback(async (v: string) => {
     try {
       const fixed = await api.baiduSetRemoteDir(v);
-      setBaidu((b) => (b ? { ...b, remote_dir: fixed } : b));
+      setBaidu((b) => (b ? { ...b, remoteDir: fixed } : b));
     } catch (e) {
       setCloudMsg({ kind: "err", text: e instanceof Error ? e.message : String(e) });
     }
@@ -554,12 +570,76 @@ export function BackupModal({
     [busy, dir, buildExportOptions],
   );
 
+  const runExportApkg = useCallback(async () => {
+    if (!dir || busy) return;
+    setBusy("apkg");
+    setNotice(null);
+    setExportProgress({ label: "准备中", done: 0, total: 1 });
+    try {
+      // 全库导出：Anki 的包按卡组组织，这里不带范围限定
+      const res = await api.exportApkg(dir);
+      setExportProgress({ label: "完成", done: 1, total: 1 });
+      const miss =
+        res.missingMedia.length > 0
+          ? `；缺 ${res.missingMedia.length} 张图（包里会留空位）`
+          : "";
+      setNotice({
+        kind: res.missingMedia.length > 0 ? "warn" : "ok",
+        text: `已导出 ${res.cards} 张卡片（含 ${res.media} 个媒体）到 ${res.path}（${formatBytes(res.bytes)}）${miss}`,
+      });
+    } catch (e) {
+      setNotice({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy("");
+    }
+  }, [busy, dir]);
+
   /**
    * `.tiku` 题库包：单文件、带逐文件 sha256。
    *
    * 导出与导入都在后端做完，前端只负责「先看一眼再确认」——
    * 整库替换是不可逆的（虽然后端会先留一份恢复前备份），不能让用户点一下就换掉。
    */
+  /** 同步：预检一个包的差异，确认后才合并 */
+  const runSyncInspect = useCallback(async () => {
+    if (!syncPack || syncBusy) return;
+    setSyncBusy("inspect");
+    setSyncNotice(null);
+    setSyncPlan(null);
+    try {
+      const hs = await api.syncCheckPack(syncPack);
+      if (!hs.ok) {
+        setSyncNotice({ kind: "err", text: hs.reason });
+        return;
+      }
+      setSyncPlan(await api.syncInspect(syncPack));
+    } catch (e) {
+      setSyncNotice({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSyncBusy("");
+    }
+  }, [syncPack, syncBusy]);
+
+  const runSyncApply = useCallback(async () => {
+    if (!syncPack || syncBusy) return;
+    setSyncBusy("apply");
+    setSyncNotice(null);
+    try {
+      const result = await api.syncApply(syncPack);
+      const parts = [`合并完成：处理 ${result.applied} 行`];
+      if (result.loserDir) parts.push(`冲突快照 ${result.loserDir}`);
+      setSyncNotice({ kind: "ok", text: parts.join("；") });
+      setSyncPlan(null);
+      onRestored?.();
+      await refresh(dir);
+      await refreshPacks(dir);
+    } catch (e) {
+      setSyncNotice({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSyncBusy("");
+    }
+  }, [syncPack, syncBusy, onRestored, refresh, refreshPacks, dir]);
+
   const runPackExport = useCallback(async () => {
     if (!dir || packBusy) return;
     setPackBusy("export");
@@ -642,6 +722,25 @@ export function BackupModal({
    * 检查会真的跑一遍「会新建什么」，所以勾选「保留两份」之后必须重算——
    * 那个开关直接改变卡片数量，拿旧的数字去执行会跟用户看到的不一致。
    */
+  /** 系统文件框：导出目录外的 .json / .apkg 也能直接选，不用先拷进来 */
+  const pickImportFile = useCallback(async () => {
+    try {
+      const chosen = await openFileDialog({
+        multiple: false,
+        filters: [
+          { name: "题库导出 / Anki 牌组", extensions: ["json", "apkg"] },
+          { name: "所有文件", extensions: ["*"] },
+        ],
+      });
+      if (typeof chosen !== "string" || !chosen) return;
+      setImportPath(chosen);
+      setImportPlan(null);
+      setImportNotice(null);
+    } catch {
+      /* 用户取消文件框，不算错误 */
+    }
+  }, []);
+
   const runImportInspect = useCallback(
     async (keep: boolean) => {
       if (!importPath || importBusy) return;
@@ -1052,6 +1151,112 @@ export function BackupModal({
             )}
           </section>
 
+          {/* 按卡合并同步：两边都留，冲突按逻辑时钟取新 */}
+          <section className="mt-4 border-t border-line pt-3.5" data-sync-section>
+            <div className="flex flex-wrap items-baseline gap-x-2">
+              <p className="text-[11.5px] tracking-wide text-ink-faint">按卡合并同步</p>
+              <span className="text-[11px] text-ink-faint">
+                选另一台机器导出的 .tiku，两边卡片都保留；同一张冲突时按逻辑时钟取新
+              </span>
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <input
+                data-sync-pack
+                value={syncPack}
+                onChange={(e) => {
+                  setSyncPack(e.target.value);
+                  setSyncPlan(null);
+                  setSyncNotice(null);
+                }}
+                placeholder="另一台机器的 .tiku 完整路径"
+                className="min-w-0 flex-1 rounded-md border border-line bg-surface px-2 py-1.5 text-[12px] text-ink"
+              />
+              <button
+                data-sync-pick
+                onClick={() => {
+                  void openFileDialog({
+                    multiple: false,
+                    filters: [{ name: "题库包", extensions: ["tiku"] }],
+                  }).then((p) => {
+                    if (typeof p === "string" && p) {
+                      setSyncPack(p);
+                      setSyncPlan(null);
+                      setSyncNotice(null);
+                    }
+                  }).catch(() => {});
+                }}
+                className="flex items-center gap-1 rounded-md border border-line px-2.5 py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.03]"
+              >
+                <FolderOpen size={12} strokeWidth={1.8} />
+                选文件
+              </button>
+              <button
+                data-sync-inspect
+                onClick={() => void runSyncInspect()}
+                disabled={!syncPack || syncBusy !== ""}
+                className="flex items-center gap-1 rounded-md border border-line px-2.5 py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.03] disabled:opacity-40"
+              >
+                {syncBusy === "inspect" ? (
+                  <Loader2 size={12} className="animate-spin" strokeWidth={1.9} />
+                ) : (
+                  <Upload size={12} strokeWidth={1.8} />
+                )}
+                检查差异
+              </button>
+            </div>
+
+            {syncNotice && (
+              <p
+                data-sync-notice
+                className={`mt-2 break-all text-[11.5px] leading-relaxed ${
+                  syncNotice.kind === "ok" ? "text-ink-soft" : "text-accent"
+                }`}
+              >
+                {syncNotice.text}
+              </p>
+            )}
+
+            {syncPlan && (
+              <div
+                data-sync-confirm
+                className="mt-2 rounded-md border border-[#e2d3b3] bg-[#fdf8ec] px-2.5 py-2 text-[11.5px] leading-relaxed text-[#8a6a1f]"
+              >
+                <p>
+                  来自设备 <code>{syncPlan.fromDevice.slice(0, 8)}</code>，逻辑时钟{" "}
+                  {syncPlan.fromLamport}。检查差异：
+                </p>
+                <ul className="mt-1 space-y-0.5">
+                  {syncPlan.tables.map((t) => (
+                    <li key={t.table} className="tabular-nums">
+                      {t.table}：新增 {t.add}、更新 {t.update}、跳过 {t.skip}
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-1 opacity-80">
+                  其中 {syncPlan.conflicts} 行会被远端覆盖，输家快照写到 backups/同步冲突-…。
+                </p>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <button
+                    data-sync-apply
+                    onClick={() => void runSyncApply()}
+                    disabled={syncBusy !== ""}
+                    className="rounded bg-[#8a6a1f] px-2.5 py-1 text-[11.5px] text-white transition hover:brightness-95 disabled:opacity-40"
+                  >
+                    {syncBusy === "apply" ? "合并中…" : "确认合并"}
+                  </button>
+                  <button
+                    onClick={() => setSyncPlan(null)}
+                    disabled={syncBusy !== ""}
+                    className="text-[11.5px] text-[#8a6a1f]/80 transition hover:underline disabled:opacity-40"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+
           {/* 合并导入：把一份 JSON 导出并进来，现有数据不动 */}
           <section className="mt-4 border-t border-line pt-3.5" data-import-section>
             <div className="flex flex-wrap items-baseline gap-x-2">
@@ -1079,11 +1284,45 @@ export function BackupModal({
               </div>
             )}
 
-            {exports.length === 0 ? (
-              <p className="mt-2 text-[11.5px] leading-relaxed text-ink-faint">
-                导出目录里还没有可导入的文件。先在上面「导出」里导一份 JSON（勾上富文本才无损），
-                或把 Anki 导出的 .apkg 放进这个目录（Anki 里要勾「支持旧版 Anki 版本」）。
-              </p>
+            {onOpenFenbi && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-line/70 bg-[#faf8f5] px-2.5 py-2">
+                <span className="min-w-0 flex-1 text-[11.5px] leading-relaxed text-ink-faint">
+                  在粉笔网页版做题时，用浏览器扩展点一下就能收进题库，
+                  免去截图识别再粘贴。
+                </span>
+                <button
+                  data-open-fenbi-from-backup
+                  onClick={onOpenFenbi}
+                  className="shrink-0 rounded-md border border-line px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+                >
+                  粉笔收题设置
+                </button>
+              </div>
+            )}
+
+            {exports.length === 0 && !importPath ? (
+              <div className="mt-2 space-y-1 text-[11.5px] leading-relaxed text-ink-faint">
+                <p>
+                  这个目录里还没有可导入的文件。先在下面「导出」里导一份 JSON（勾上富文本才无损），
+                  或把 Anki 导出的 .apkg 放进这个目录（Anki 里要勾「支持旧版 Anki 版本」）。
+                </p>
+                {/* 空列表时最容易误会成「没有导入功能」：把实际在查的目录写出来，
+                    目录指错（比如指到空的网盘同步夹）一眼就能发现 */}
+                <p className="break-all">
+                  正在查：
+                  <code className="text-ink-soft">
+                    {`${dir ? dir.replace(/[\\/]+$/, "") : "默认备份目录"}\\导出`}
+                  </code>
+                </p>
+                <button
+                  data-import-pick-empty
+                  onClick={() => void pickImportFile()}
+                  className="mt-1 inline-flex items-center gap-1 rounded-md border border-line px-2.5 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-black/[0.03]"
+                >
+                  <FolderOpen size={12} strokeWidth={1.8} />
+                  从其他位置选文件
+                </button>
+              </div>
             ) : (
               <>
                 <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -1102,7 +1341,20 @@ export function BackupModal({
                         {f.name}（{formatBytes(f.bytes)}）
                       </option>
                     ))}
+                    {importPath && !exports.some((f) => f.path === importPath) && (
+                      <option value={importPath}>{importPath.split(/[\\/]/).pop()}</option>
+                    )}
                   </select>
+                  <button
+                    data-import-pick
+                    title="从任意位置选文件"
+                    onClick={() => void pickImportFile()}
+                    disabled={importBusy !== ""}
+                    className="flex items-center gap-1 rounded-md border border-line px-2.5 py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.03] disabled:opacity-40"
+                  >
+                    <FolderOpen size={12} strokeWidth={1.8} />
+                    选文件
+                  </button>
                   <button
                     data-import-inspect
                     onClick={() => void runImportInspect(keepDup)}
@@ -1459,6 +1711,20 @@ export function BackupModal({
                 )}
                 JSON（完整）
               </button>
+              <button
+                onClick={() => void runExportApkg()}
+                data-backup-export="apkg"
+                disabled={!dir || busy !== ""}
+                title="Anki 旧版格式包（.apkg），Anki 打开即可导入；公式转 LaTeX 文本，样式不保留"
+                className="flex items-center gap-1.5 rounded-md border border-line px-2.5 py-1.5 text-[12px] text-ink-soft transition hover:bg-black/[0.03] disabled:opacity-40"
+              >
+                {busy === "apkg" ? (
+                  <Loader2 size={13} className="animate-spin" strokeWidth={1.9} />
+                ) : (
+                  <FileJson size={13} strokeWidth={1.8} />
+                )}
+                .apkg（给 Anki）
+              </button>
             </div>
             {exportProgress && (busy === "csv" || busy === "json" || exportProgress.label === "完成") && (
               <div data-export-progress className="mt-2">
@@ -1555,9 +1821,9 @@ export function BackupModal({
                   className="flex items-center gap-2 rounded-md border border-line bg-paper px-2.5 py-1.5 text-[12px]"
                 >
                   <span className="truncate text-ink">{baidu.nickname || "已登录"}</span>
-                  {baidu.quota_total > 0 && (
+                  {baidu.quotaTotal > 0 && (
                     <span className="shrink-0 text-[10.5px] text-ink-faint">
-                      {formatBytes(baidu.quota_used)} / {formatBytes(baidu.quota_total)}
+                      {formatBytes(baidu.quotaUsed)} / {formatBytes(baidu.quotaTotal)}
                     </span>
                   )}
                   <button
@@ -1570,8 +1836,8 @@ export function BackupModal({
                   </button>
                 </div>
                 <input
-                  key={baidu.remote_dir}
-                  defaultValue={baidu.remote_dir}
+                  key={baidu.remoteDir}
+                  defaultValue={baidu.remoteDir}
                   onBlur={(e) => void saveBaiduDir(e.target.value)}
                   placeholder="/apps/TiKu"
                   spellCheck={false}
@@ -1736,9 +2002,31 @@ export function BackupModal({
 
         <footer className="flex items-center gap-2 border-t border-line px-5 py-2.5">
           <HardDriveDownload size={13} strokeWidth={1.7} className="text-ink-faint" />
-          <span className="text-[11px] text-ink-faint">
+          <span className="min-w-0 flex-1 text-[11px] text-ink-faint">
             数据库本体在 data 目录，备份只是副本；删备份不影响正在用的数据
           </span>
+          <button
+            data-export-diagnostics
+            onClick={() => {
+              void api
+                .exportDiagnostics(dir)
+                .then((r) =>
+                  setNotice({
+                    kind: "ok",
+                    text: `诊断包已导出：${r.path}（不含题库内容）`,
+                  }),
+                )
+                .catch((e) =>
+                  setNotice({
+                    kind: "err",
+                    text: e instanceof Error ? e.message : String(e),
+                  }),
+                );
+            }}
+            className="shrink-0 rounded-md border border-line px-2 py-1 text-[11px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+          >
+            导出诊断包
+          </button>
         </footer>
       </div>
 

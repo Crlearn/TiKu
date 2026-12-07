@@ -2,7 +2,7 @@
  * ProseMirror schema：卡片正文的最小集合。
  *
  * 只有四种「块」：段落、独立公式、代码块；行内四种：文字、行内公式、图片、填空；
- * 外加三个文字样式 mark：加粗 / 斜体 / 下划线。
+ * 外加六个文字样式 mark：加粗 / 斜体 / 下划线 / 删除线 / 上标 / 下标。
  * 不做标题 / 列表 / 表格：这个工具的正文字段就是一问一答，块级结构越多，
  * 序列化回标记字符串的边界越难保证。需要排版时靠空行和独立公式已经够用，
  * 代码则整块放进 code_block（内部只认纯文字）。
@@ -185,6 +185,18 @@ export const schema = new Schema({
     underline: {
       parseDOM: [{ tag: "u" }],
       toDOM: () => ["u", 0] as DOMOutputSpec,
+    },
+    strike: {
+      parseDOM: [{ tag: "s" }, { tag: "del" }, { tag: "strike" }],
+      toDOM: () => ["s", 0] as DOMOutputSpec,
+    },
+    sup: {
+      parseDOM: [{ tag: "sup" }],
+      toDOM: () => ["sup", 0] as DOMOutputSpec,
+    },
+    sub: {
+      parseDOM: [{ tag: "sub" }],
+      toDOM: () => ["sub", 0] as DOMOutputSpec,
     },
   },
 });

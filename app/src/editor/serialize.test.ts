@@ -114,6 +114,18 @@ describe("markerToDoc / docToMarker", () => {
     expect(docToMarker(markerToDoc("<b>粗$a$粗</b>"))).toBe("<b>粗$a$粗</b>");
   });
 
+  it("删除线 / 上标 / 下标往返", () => {
+    const src = "<s>删</s><sup>2</sup><sub>1</sub>";
+    const doc = markerToDoc(src);
+    const marks: string[][] = [];
+    doc.descendants((n) => {
+      if (n.isText) marks.push(n.marks.map((m) => m.type.name));
+      return true;
+    });
+    expect(marks).toEqual([["strike"], ["sup"], ["sub"]]);
+    expect(docToMarker(doc)).toBe(src);
+  });
+
   it("填空里可以套公式", () => {
     const src = "{{c1::$\\dfrac{A}{B}$}}";
     const doc = markerToDoc(src);
@@ -188,6 +200,13 @@ describe("纯文本抽取", () => {
     const asString = valueToPlain(src);
     const asDoc = valueToPlain(markerToDoc(src).toJSON());
     expect(asDoc).toBe(asString);
+  });
+
+  it("直接传 PMNode 不当作空文档", () => {
+    // 知识卡附题在内存里存的就是 PMNode；以前会走进「type 不是 doc」的分支，显示成空白
+    const doc = markerToDoc("尾数法：先看末位");
+    expect(valueToDoc(doc)).toBe(doc);
+    expect(valueToPlain(doc)).toBe("尾数法：先看末位");
   });
 
   it("未知值不炸", () => {
@@ -278,6 +297,12 @@ describe("列表预览分段", () => {
     const text = segs.map((s) => ("text" in s ? s.text : "")).join("");
     expect(text.endsWith("…")).toBe(true);
     expect(text.length).toBeLessThanOrEqual(21);
+  });
+
+  it("预览保留换行与行首缩进", () => {
+    const segs = valueToPreviewSegments("第一行\n    缩进");
+    const text = segs.map((s) => ("text" in s ? s.text : "")).join("");
+    expect(text).toBe("第一行\n    缩进");
   });
 });
 

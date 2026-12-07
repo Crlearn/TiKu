@@ -1,4 +1,4 @@
-import { Check, CirclePause, CirclePlay, Clock, Dices, FolderInput, LayoutGrid, Layers, List, Menu, Play, Search, Tag, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, CirclePause, CirclePlay, Clock, Dices, FolderInput, FolderOpen, LayoutGrid, Layers, List, Menu, Play, Redo2, Search, Tag, Trash2, Undo2, X } from "lucide-react";
 import {
   useMemo,
   useRef,
@@ -6,14 +6,160 @@ import {
   useEffect,
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
+  type UIEvent as ReactUIEvent,
 } from "react";
 import { valueToPreviewSegments } from "../editor/serialize";
-import { useMediaUrl } from "../lib/media";
+import { useMediaThumbUrl } from "../lib/media";
+import { shouldLoadMore } from "../lib/pageWindow";
+import { JOURNAL_LIMIT, redoLast, redoTo, undoLast, undoTo, useJournal } from "../lib/journal";
 import { splitByTokens } from "../lib/searchHighlight";
 import type { CardSummary, DeckNode, NotetypeInfo, ReviewQuota, TagStat } from "../types";
 import { api } from "../api";
 import { stateLabel, stateTone } from "../utils";
 import { Formula } from "./ContentView";
+
+
+/**
+ * 顶部撤销 / 重做。按钮上直接写「撤什么」，不用点开猜；旁边的下拉是历史，
+ * 点哪一行就连撤到那一步之前——和 Word 的撤销列表一个意思。
+ */
+function UndoControl({
+  onNotice,
+}: {
+  onNotice?: (text: string, isError: boolean) => void;
+}) {
+  const { undo, redo } = useJournal();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  async function step(kind: "undo" | "redo") {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const entry = kind === "undo" ? await undoLast() : await redoLast();
+      if (!entry) {
+        onNotice?.(
+          kind === "undo" ? "没有可撤销的操作了" : "没有可重做的操作了",
+          false,
+        );
+      } else {
+        onNotice?.(`${kind === "undo" ? "已撤销" : "已重做"}：${entry.label}`, false);
+      }
+    } catch (e) {
+      onNotice?.(
+        `${kind === "undo" ? "撤销" : "重做"}失败：${e instanceof Error ? e.message : String(e)}`,
+        true,
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function jump(kind: "undo" | "redo", id: number, label: string) {
+    if (busy) return;
+    setOpen(false);
+    setBusy(true);
+    try {
+      const n = kind === "undo" ? await undoTo(id) : await redoTo(id);
+      onNotice?.(
+        n > 1
+          ? `${kind === "undo" ? "已回退" : "已前进"} ${n} 步，到「${label}」之前`
+          : `${kind === "undo" ? "已撤销" : "已重做"}：${label}`,
+        false,
+      );
+    } catch (e) {
+      onNotice?.(
+        `${kind === "undo" ? "回退" : "前进"}失败：${e instanceof Error ? e.message : String(e)}`,
+        true,
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const canUndo = undo.length > 0;
+  const canRedo = redo.length > 0;
+
+  return (
+    <div className="relative flex shrink-0 items-center overflow-hidden rounded-md border border-line">
+      <button
+        onClick={() => void step("undo")}
+        disabled={!canUndo || busy}
+        title={canUndo ? `撤销：${undo[0].label}（Ctrl+Z）` : "没有可撤销的操作"}
+        data-undo
+        className="grid h-7 w-7 place-items-center text-ink-soft transition hover:bg-black/[0.04] hover:text-ink disabled:opacity-30 disabled:hover:bg-transparent"
+      >
+        <Undo2 size={13} strokeWidth={1.9} />
+      </button>
+      <button
+        onClick={() => setOpen((v) => !v)}
+        title="撤销历史"
+        data-undo-history
+        className="grid h-7 w-5 place-items-center border-l border-line text-ink-faint transition hover:bg-black/[0.04] hover:text-ink-soft"
+      >
+        <ChevronDown size={11} strokeWidth={2} />
+      </button>
+      <button
+        onClick={() => void step("redo")}
+        disabled={!canRedo || busy}
+        title={canRedo ? `重做：${redo[0].label}（Ctrl+Y 或 Ctrl+Shift+Z）` : "没有可重做的操作"}
+        data-redo
+        className="grid h-7 w-7 place-items-center border-l border-line text-ink-soft transition hover:bg-black/[0.04] hover:text-ink disabled:opacity-30 disabled:hover:bg-transparent"
+      >
+        <Redo2 size={13} strokeWidth={1.9} />
+      </button>
+
+      {open && (
+        <>
+          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-20 mt-1.5 w-64 rounded-lg border border-line bg-surface p-1.5 shadow-lg">
+            <p className="px-1.5 pb-1 text-[10.5px] text-ink-faint">
+              撤销历史 · 最多留 {JOURNAL_LIMIT} 步，点一行回退到那一步之前
+            </p>
+            {undo.length === 0 ? (
+              <p className="px-1.5 py-1.5 text-[11.5px] text-ink-faint">还没有可撤的操作</p>
+            ) : (
+              <div className="max-h-56 overflow-y-auto">
+                {undo.map((e) => (
+                  <button
+                    key={e.id}
+                    onClick={() => void jump("undo", e.id, e.label)}
+                    className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-[11.5px] text-ink-soft transition hover:bg-black/[0.04] hover:text-ink"
+                  >
+                    <Undo2 size={11} strokeWidth={1.8} className="shrink-0 text-ink-faint" />
+                    <span className="truncate">{e.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {redo.length > 0 && (
+              <>
+                <p className="mt-1 border-t border-line/70 px-1.5 pb-1 pt-1.5 text-[10.5px] text-ink-faint">
+                  可重做
+                </p>
+                <div className="max-h-32 overflow-y-auto">
+                  {redo.map((e) => (
+                    <button
+                      key={e.id}
+                      onClick={() => void jump("redo", e.id, e.label)}
+                      className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-[11.5px] text-ink-soft transition hover:bg-black/[0.04] hover:text-ink"
+                    >
+                      <Redo2 size={11} strokeWidth={1.8} className="shrink-0 text-ink-faint" />
+                      <span className="truncate">{e.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+            <p className="mt-1 border-t border-line/70 px-1.5 pt-1.5 text-[10.5px] leading-relaxed text-ink-faint">
+              导入、恢复备份、模板编辑不在撤销范围；关掉应用历史就清空。
+            </p>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
 
 interface Props {
   cards: CardSummary[];
@@ -76,7 +222,12 @@ interface Props {
   /** 列表排序（manual / due / created / updated / wrong / difficulty），null = 手排 */
   sort?: string;
   onSort?: (sort: string) => void;
+  /** 父组是否包含子组卡片；关掉只看直属卡 */
+  includeChildren?: boolean;
+  onIncludeChildrenChange?: (value: boolean) => void;
   tags?: TagStat[];
+  /** 撤销 / 重做之后把结果说一声（isError 走错误提示条） */
+  onUndoNotice?: (text: string, isError: boolean) => void;
 }
 
 const typeTone: Record<string, string> = {
@@ -84,6 +235,7 @@ const typeTone: Record<string, string> = {
   NOTE: "bg-[#f2f0ec] text-[#6f6a60]",
   CHOICE: "bg-[#f3eef7] text-[#6d5a80]",
   CLOZE: "bg-[#eef4f2] text-[#4c7a6f]",
+  KNOWLEDGE: "bg-[#f5f1e9] text-[#7c6a4f]",
 };
 
 // 卡片左侧的细色条，与类型徽标同色系但更实，给列表一个视觉锚点
@@ -92,6 +244,7 @@ const typeBar: Record<string, string> = {
   NOTE: "bg-[#c2b8a4]",
   CHOICE: "bg-[#b7a6c9]",
   CLOZE: "bg-[#94b8ab]",
+  KNOWLEDGE: "bg-[#c2ad8a]",
 };
 
 /**
@@ -99,7 +252,7 @@ const typeBar: Record<string, string> = {
  * 图片给一个压小的缩略图——看得出「这里有张图」，又不把行高撑开。
  */
 function PreviewImage({ asset, alt }: { asset: string; alt: string }) {
-  const url = useMediaUrl(asset);
+  const url = useMediaThumbUrl(asset);
   if (!url) {
     return (
       <span className="mx-0.5 rounded bg-black/[0.04] px-1 text-[12px] text-ink-soft">
@@ -201,7 +354,10 @@ export function CardList({
   onFilterType,
   sort = "manual",
   onSort,
+  includeChildren = false,
+  onIncludeChildrenChange,
   tags = [],
+  onUndoNotice,
 }: Props) {
   const searchMode = query.trim().length > 0;
   const picking = (selected?.size ?? 0) > 0;
@@ -216,6 +372,101 @@ export function CardList({
   /** 所选卡组池子里有多少张卡（后端现算，含子树、按勾选取并集） */
   const [quizPool, setQuizPool] = useState<number | null>(null);
   const blurTimer = useRef<number | null>(null);
+  /**
+   * 增量渲染：万张卡时一次渲染上万个 DOM 是最先疼的地方。
+   * 这里用「先出前 N 行、滚到底再加」的分页方案而不是窗口化虚拟滚动：
+   * 列表项高度不固定（公式、图片、标签换行），窗口化要测量每行高度，
+   * 会把多选、拖拽、键盘导航全部推翻重测；分页只动渲染数量，语义不变。
+   */
+  const PAGE_SIZE = 200;
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  // 换卡组 / 换搜索词后从头开始，不然新结果只显示之前滚到的那一段
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [query, selectedDeckId, variant]);
+  // 卡片总数变少时把计数收回来，避免留一个远超实际的大数
+  useEffect(() => {
+    if (visibleCount > cards.length) setVisibleCount(Math.max(PAGE_SIZE, cards.length));
+  }, [cards.length, visibleCount]);
+  const deckById = useMemo(
+    () => new Map(decks.map((d) => [d.id, d])),
+    [decks],
+  );
+
+  /**
+   * 父组视图按卡组树深度优先分节：先自己，再按子组顺序往下走。
+   * 关掉「含子组」、搜索态、错题集、全库视图都不分节。
+   */
+  const groups = useMemo<{ deck: DeckNode; cards: CardSummary[] }[] | null>(() => {
+    if (!includeChildren || searchMode || variant === "wrong" || !selectedDeckId) return null;
+    const root = deckById.get(selectedDeckId);
+    if (!root) return null;
+    const children = new Map<string, DeckNode[]>();
+    for (const d of decks) {
+      const key = d.parent_id ?? "";
+      const arr = children.get(key) ?? [];
+      arr.push(d);
+      children.set(key, arr);
+    }
+    const byDeck = new Map<string, CardSummary[]>();
+    for (const c of cards) {
+      const arr = byDeck.get(c.deck_id) ?? [];
+      arr.push(c);
+      byDeck.set(c.deck_id, arr);
+    }
+    const out: { deck: DeckNode; cards: CardSummary[] }[] = [];
+    const walk = (d: DeckNode) => {
+      const own = byDeck.get(d.id) ?? [];
+      if (own.length) out.push({ deck: d, cards: own });
+      for (const kid of children.get(d.id) ?? []) walk(kid);
+    };
+    walk(root);
+    return out;
+  }, [includeChildren, searchMode, variant, selectedDeckId, decks, deckById, cards]);
+
+  const orderedCards = useMemo(
+    () => (groups ? groups.flatMap((g) => g.cards) : cards),
+    [groups, cards],
+  );
+  const shownCards = orderedCards.slice(0, visibleCount);
+  /** 分组渲染时也遵守同一条全局分页线，不会一次把后面的组全放出来 */
+  const shownGroups = useMemo(() => {
+    if (!groups) return null;
+    let left = visibleCount;
+    return groups
+      .map((g) => {
+        const take = g.cards.slice(0, left);
+        left -= take.length;
+        return { deck: g.deck, cards: take };
+      })
+      .filter((g) => g.cards.length > 0);
+  }, [groups, visibleCount]);
+  /** 每组的完整卡片数（不受分页影响） */
+  const groupCount = useMemo(
+    () => new Map((groups ?? []).map((g) => [g.deck.id, g.cards.length])),
+    [groups],
+  );
+  /** 右侧分组导航当前高亮哪一组，随滚动更新 */
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  useEffect(() => {
+    setActiveGroupId(shownGroups?.length ? shownGroups[0].deck.id : null);
+  }, [shownGroups]);
+
+  /** 节标题：相对当前父组显示路径，避免每层都重复根名字 */
+  function groupLabel(d: DeckNode): string {
+    const root = selectedDeckId ? deckById.get(selectedDeckId) : null;
+    if (!root || d.id === root.id) return d.name;
+    const rest = d.path.startsWith(root.path) ? d.path.slice(root.path.length) : "";
+    const names = rest
+      .split("/")
+      .filter(Boolean)
+      .map((id) => deckById.get(id)?.name)
+      .filter((n): n is string => !!n);
+    return names.length ? names.join(" › ") : d.name;
+  }
+
   /** 列表 / 网格视图，记在本机（纯观感偏好，不进库） */
   const [cardView, setCardView] = useState<"list" | "grid">(() => {
     try {
@@ -330,6 +581,163 @@ export function CardList({
     resetDrag();
   }
 
+  /** 一张卡的列表行。分节视图与平铺视图共用，避免两处渲染逻辑漂移。 */
+  function renderCard(c: CardSummary) {
+    const picked = selected?.has(c.id) ?? false;
+    return (
+      <li
+        key={c.id}
+        data-card-id={c.id}
+        draggable={canReorder && cardView === "list"}
+        onDragStart={(e) => {
+          if (!canReorder) return;
+          setDragId(c.id);
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", c.id);
+        }}
+        onDragOver={(e) => handleDragOver(e, c)}
+        onDrop={handleDrop}
+        onDragEnd={resetDrag}
+        onClick={(e) => {
+          // 拖动结束时也会补一个 click，别把拖拽当成打开
+          if (dragId) return;
+          if (picking || e.ctrlKey || e.metaKey || e.shiftKey) {
+            e.preventDefault();
+            onToggleSelect?.(c, e.shiftKey);
+            return;
+          }
+          onCardOpen(c);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onCardContext(e, c);
+        }}
+        className={`group relative overflow-hidden rounded-lg border py-2.5 pl-3.5 pr-3 transition min-[900px]:pl-4 min-[900px]:pr-4 ${
+          picked
+            ? "border-accent/50 bg-accent-soft/40 ring-1 ring-inset ring-accent/25"
+            : activeId === c.id
+              ? "border-[#c9b9a3] bg-surface shadow-[0_2px_10px_rgba(34,37,42,0.09)]"
+              : "border-line bg-surface hover:border-[#d8cfc2] hover:shadow-[0_2px_8px_rgba(34,37,42,0.055)]"
+        } ${canReorder && cardView === "list" ? "cursor-grab active:cursor-grabbing" : ""} ${
+          dragId === c.id ? "opacity-40" : ""
+        }`}
+      >
+        {dropAt?.id === c.id && (
+          <span
+            className={`pointer-events-none absolute inset-x-0 z-10 h-[2px] bg-accent ${
+              dropAt.before ? "top-0" : "bottom-0"
+            }`}
+          />
+        )}
+        <span
+          className={`absolute inset-y-0 left-0 w-[2.5px] ${
+            typeBar[c.notetype_type] ?? "bg-[#d5cec2]"
+          }`}
+        />
+        <div className={cardView === "grid" ? "flex flex-wrap items-start gap-1.5" : "flex items-start gap-2.5"}>
+          {(picking || picked) && (
+            <span
+              data-batch-check
+              className={`mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border transition ${
+                picked
+                  ? "border-accent bg-accent text-white"
+                  : "border-[#cfc7ba] bg-surface text-transparent"
+              }`}
+            >
+              <Check size={10} strokeWidth={3.2} />
+            </span>
+          )}
+          <span
+            className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] tracking-wide ${
+              typeTone[c.notetype_type] ?? "bg-[#f2f0ec] text-[#6f6a60]"
+            }`}
+          >
+            {c.notetype_name}
+          </span>
+          <p
+            className={
+              cardView === "grid"
+                ? "order-last mt-0.5 w-full min-w-0 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-ink line-clamp-6"
+                : "min-w-0 flex-1 whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-ink line-clamp-6"
+            }
+          >
+            <PreviewLine
+              tokens={searchMode ? tokens : undefined}
+              value={
+                frontField[c.notetype_id] in c.fields
+                  ? c.fields[frontField[c.notetype_id]]
+                  : Object.values(c.fields ?? {})[0]
+              }
+            />
+          </p>
+          {wrongCounts?.[c.id] ? (
+            <span className="shrink-0 rounded bg-[#f8efe6] px-1.5 py-0.5 text-[11px] text-[#9a6b3a]">
+              错 {wrongCounts[c.id]} 次
+            </span>
+          ) : null}
+          {c.state && (
+            <span
+              className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${
+                stateTone[c.state] ?? "bg-[#f2f0ec] text-[#6f6a60]"
+              }`}
+            >
+              {stateLabel[c.state] ?? c.state}
+            </span>
+          )}
+          {c.suspended && (
+            <span
+              title="已暂停：不进复习队列，到期日保留"
+              className="flex shrink-0 items-center gap-0.5 rounded bg-[#efe9df] px-1.5 py-0.5 text-[11px] text-[#8a7c66]"
+            >
+              <CirclePause size={9} strokeWidth={2} />
+              已暂停
+            </span>
+          )}
+        </div>
+
+        {c.tags.length > 0 && (
+          <div
+            className={`mt-1.5 flex flex-wrap gap-1 ${
+              cardView === "grid" ? "" : picking ? "pl-[80px]" : "pl-[54px]"
+            }`}
+          >
+            {c.tags.map((t) => (
+              <span
+                key={t}
+                className="rounded bg-black/[0.035] px-1.5 py-0.5 text-[11px] text-ink-soft"
+              >
+                #{t}
+              </span>
+            ))}
+          </div>
+        )}
+      </li>
+    );
+  }
+
+  const listClass =
+    cardView === "grid"
+      ? "grid gap-2.5 grid-cols-[repeat(auto-fill,minmax(210px,1fr))]"
+      : "grid gap-2.5";
+  /** 跨卡组分节时手排没有意义（拖到别组会打乱 prev/next），暂时关掉 */
+  const canReorder = reorderable && !(groups && groups.length > 1);
+
+  /** 滚动时更新右侧分组导航的高亮，并提前加载下一页 */
+  function handleScroll(e: ReactUIEvent<HTMLDivElement>) {
+    const el = e.currentTarget;
+    if (shouldLoadMore(el.scrollHeight, el.scrollTop, el.clientHeight, 400)) {
+      setVisibleCount((n) => (n < orderedCards.length ? n + PAGE_SIZE : n));
+    }
+    if (!shownGroups || shownGroups.length === 0) return;
+    const top = el.getBoundingClientRect().top;
+    let active = shownGroups[0].deck.id;
+    for (const g of shownGroups) {
+      const node = el.querySelector<HTMLElement>(`[data-deck-group="${g.deck.id}"]`);
+      if (node && node.getBoundingClientRect().top <= top + 16) active = g.deck.id;
+    }
+    setActiveGroupId((prev) => (prev === active ? prev : active));
+  }
+
   return (
     <main className="flex min-h-0 flex-1 flex-col">
       <header className="flex items-center gap-3 border-b border-line px-4 py-3 min-[900px]:px-6">
@@ -360,6 +768,7 @@ export function CardList({
                     : `${cards.length} 张卡片`}
           </p>
         </div>
+        <UndoControl onNotice={onUndoNotice} />
         {isWrong ? (
           <button
             onClick={onStartConsolidate}
@@ -459,6 +868,7 @@ export function CardList({
             )}
             <button
               onClick={onNewCard}
+              title="新建一张卡片（在任意程序里按 Ctrl+Alt+N 可全局快速记卡）"
               className="shrink-0 rounded-md border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
             >
               新建卡片
@@ -487,6 +897,7 @@ export function CardList({
           <Search size={14} strokeWidth={1.8} className="shrink-0 text-ink-faint" />
           <input
             value={query}
+            data-search-input
             onChange={(e) => onQueryChange(e.target.value)}
             onFocus={() => {
               if (blurTimer.current) window.clearTimeout(blurTimer.current);
@@ -502,7 +913,7 @@ export function CardList({
                 setHistOpen(false);
               }
             }}
-            placeholder="搜索卡片内容或标签"
+            placeholder="搜索内容；支持 tag:名字 deck:名字 type:QA is:wrong is:suspended"
             className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-faint"
           />
           {searchMode && (
@@ -599,6 +1010,28 @@ export function CardList({
                 <option value="wrong">按错误次数</option>
                 <option value="difficulty">按难度（易→难）</option>
               </select>
+
+              {selectedDeckId && (
+                <button
+                  type="button"
+                  data-include-children
+                  aria-pressed={includeChildren}
+                  onClick={() => onIncludeChildrenChange?.(!includeChildren)}
+                  title={
+                    includeChildren
+                      ? "当前含子组卡片；点一下只看本卡组的直属卡"
+                      : "当前只看直属卡；点一下把子组卡片也放进来"
+                  }
+                  className={`flex items-center gap-1 rounded border px-2 py-0.5 text-[11.5px] transition ${
+                    includeChildren
+                      ? "border-accent/50 bg-accent-soft text-accent"
+                      : "border-line text-ink-soft hover:border-[#d8cfc2]"
+                  }`}
+                >
+                  <FolderOpen size={11} strokeWidth={1.8} />
+                  含子组
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -679,14 +1112,17 @@ export function CardList({
         )}
       </div>
 
+      <div className="relative min-h-0 flex-1">
       <div
+        ref={scrollRef}
+        onScroll={handleScroll}
         onContextMenu={(e) => {
           // 只在空白处（不是卡片、不是按钮）弹菜单
           if ((e.target as HTMLElement).closest("[data-card-id]")) return;
           e.preventDefault();
           onBlankContext?.(e);
         }}
-        className="min-h-0 flex-1 overflow-y-auto bg-[linear-gradient(180deg,#f6f2ec_0%,#faf8f5_140px)] px-3 py-3 min-[900px]:px-6 min-[900px]:py-4"
+        className="h-full overflow-y-auto bg-[linear-gradient(180deg,#f6f2ec_0%,#faf8f5_140px)] px-3 py-3 min-[900px]:px-6 min-[900px]:py-4"
       >
         {cards.length === 0 && !loading ? (
           <div className="grid place-items-center py-20 text-center">
@@ -699,150 +1135,66 @@ export function CardList({
                   : "这里还是空的。先建个卡组，再往里面放卡片。"}
             </p>
           </div>
-        ) : (
-          <ul
-            className={
-              cardView === "grid"
-                ? "grid gap-2.5 grid-cols-[repeat(auto-fill,minmax(210px,1fr))]"
-                : "grid gap-2.5"
-            }
-          >
-            {cards.map((c) => {
-              const picked = selected?.has(c.id) ?? false;
-              return (
-              <li
-                key={c.id}
-                data-card-id={c.id}
-                draggable={reorderable && cardView === "list"}
-                onDragStart={(e) => {
-                  if (!reorderable) return;
-                  setDragId(c.id);
-                  e.dataTransfer.effectAllowed = "move";
-                  e.dataTransfer.setData("text/plain", c.id);
-                }}
-                onDragOver={(e) => handleDragOver(e, c)}
-                onDrop={handleDrop}
-                onDragEnd={resetDrag}
-                onClick={(e) => {
-                  // 拖动结束时也会补一个 click，别把拖拽当成打开
-                  if (dragId) return;
-                  // 批量模式里单击就是勾选/取消，不再打开详情；
-                  // 平时带 Ctrl/Cmd 或 Shift 单击才进多选。
-                  if (picking || e.ctrlKey || e.metaKey || e.shiftKey) {
-                    e.preventDefault();
-                    onToggleSelect?.(c, e.shiftKey);
-                    return;
-                  }
-                  onCardOpen(c);
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  onCardContext(e, c);
-                }}
-                className={`group relative overflow-hidden rounded-lg border py-2.5 pl-3.5 pr-3 transition min-[900px]:pl-4 min-[900px]:pr-4 ${
-                  picked
-                    ? "border-accent/50 bg-accent-soft/40 ring-1 ring-inset ring-accent/25"
-                    : activeId === c.id
-                      ? "border-[#c9b9a3] bg-surface shadow-[0_2px_10px_rgba(34,37,42,0.09)]"
-                      : "border-line bg-surface hover:border-[#d8cfc2] hover:shadow-[0_2px_8px_rgba(34,37,42,0.055)]"
-                } ${reorderable && cardView === "list" ? "cursor-grab active:cursor-grabbing" : ""} ${
-                  dragId === c.id ? "opacity-40" : ""
-                }`}
-              >
-                {dropAt?.id === c.id && (
-                  <span
-                    className={`pointer-events-none absolute inset-x-0 z-10 h-[2px] bg-accent ${
-                      dropAt.before ? "top-0" : "bottom-0"
-                    }`}
-                  />
-                )}
-                <span
-                  className={`absolute inset-y-0 left-0 w-[2.5px] ${
-                    typeBar[c.notetype_type] ?? "bg-[#d5cec2]"
-                  }`}
-                />
-                <div className={cardView === "grid" ? "flex flex-wrap items-start gap-1.5" : "flex items-start gap-2.5"}>
-                  {(picking || picked) && (
-                    <span
-                      data-batch-check
-                      className={`mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border transition ${
-                        picked
-                          ? "border-accent bg-accent text-white"
-                          : "border-[#cfc7ba] bg-surface text-transparent"
-                      }`}
-                    >
-                      <Check size={10} strokeWidth={3.2} />
-                    </span>
-                  )}
-                  <span
-                    className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] tracking-wide ${
-                      typeTone[c.notetype_type] ?? "bg-[#f2f0ec] text-[#6f6a60]"
-                    }`}
-                  >
-                    {c.notetype_name}
+        ) : shownGroups && shownGroups.length > 0 ? (
+          <div className="space-y-5">
+            {shownGroups.map((g) => (
+              <section key={g.deck.id} data-group-section={g.deck.id}>
+                <div
+                  data-deck-group={g.deck.id}
+                  className="sticky top-0 z-10 -mx-3 mb-2 flex items-center gap-2 border-b border-line/80 bg-[#f6f2ec]/95 px-3 py-1.5 backdrop-blur min-[900px]:-mx-6 min-[900px]:px-6"
+                >
+                  <FolderOpen size={12} strokeWidth={1.8} className="shrink-0 text-accent" />
+                  <span className="truncate text-[12px] font-medium text-ink-mid">
+                    {groupLabel(g.deck)}
                   </span>
-                  <p
-                    className={
-                      cardView === "grid"
-                        ? "order-last mt-0.5 w-full min-w-0 break-words text-[13px] leading-relaxed text-ink line-clamp-6"
-                        : "min-w-0 flex-1 break-words text-[13.5px] leading-relaxed text-ink"
-                    }
-                  >
-                    <PreviewLine
-                      tokens={searchMode ? tokens : undefined}
-                      value={
-                        frontField[c.notetype_id] in c.fields
-                          ? c.fields[frontField[c.notetype_id]]
-                          : Object.values(c.fields ?? {})[0]
-                      }
-                    />
-                  </p>
-                  {wrongCounts?.[c.id] ? (
-                    <span className="shrink-0 rounded bg-[#f8efe6] px-1.5 py-0.5 text-[11px] text-[#9a6b3a]">
-                      错 {wrongCounts[c.id]} 次
-                    </span>
-                  ) : null}
-                  {c.state && (
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${
-                        stateTone[c.state] ?? "bg-[#f2f0ec] text-[#6f6a60]"
-                      }`}
-                    >
-                      {stateLabel[c.state] ?? c.state}
-                    </span>
-                  )}
-                  {c.suspended && (
-                    <span
-                      title="已暂停：不进复习队列，到期日保留"
-                      className="flex shrink-0 items-center gap-0.5 rounded bg-[#efe9df] px-1.5 py-0.5 text-[11px] text-[#8a7c66]"
-                    >
-                      <CirclePause size={9} strokeWidth={2} />
-                      已暂停
-                    </span>
-                  )}
+                  <span className="ml-auto shrink-0 text-[11px] tabular-nums text-ink-faint">
+                    {groupCount.get(g.deck.id) ?? g.cards.length}
+                  </span>
                 </div>
-
-                {c.tags.length > 0 && (
-                  <div
-                    className={`mt-1.5 flex flex-wrap gap-1 ${
-                      cardView === "grid" ? "" : picking ? "pl-[80px]" : "pl-[54px]"
-                    }`}
-                  >
-                    {c.tags.map((t) => (
-                      <span
-                        key={t}
-                        className="rounded bg-black/[0.035] px-1.5 py-0.5 text-[11px] text-ink-soft"
-                      >
-                        #{t}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </li>
-              );
-            })}
-          </ul>
+                <ul className={listClass}>{g.cards.map(renderCard)}</ul>
+              </section>
+            ))}
+          </div>
+        ) : (
+          <ul className={listClass}>{shownCards.map(renderCard)}</ul>
         )}
+        {shownCards.length < cards.length && (
+          <p
+            data-list-more
+            className="py-3 text-center text-[11.5px] text-ink-faint"
+          >
+            已显示 {shownCards.length} / {cards.length} 张，继续往下滚自动加载
+          </p>
+        )}
+      </div>
+
+      {shownGroups && shownGroups.length > 1 && (
+        <nav
+          aria-label="卡组分组导航"
+          className="absolute right-1 top-2 z-20 hidden max-h-[80%] w-[96px] flex-col items-end gap-0.5 overflow-y-auto rounded-md border border-line/70 bg-surface/90 p-1 shadow-sm backdrop-blur min-[900px]:flex"
+        >
+          {shownGroups.map((g) => (
+            <button
+              key={g.deck.id}
+              data-group-jump={g.deck.id}
+              title={`跳到 ${groupLabel(g.deck)}`}
+              onClick={() => {
+                scrollRef.current
+                  ?.querySelector<HTMLElement>(`[data-deck-group="${g.deck.id}"]`)
+                  ?.scrollIntoView({ block: "start" });
+                setActiveGroupId(g.deck.id);
+              }}
+              className={`w-full truncate rounded px-1.5 py-0.5 text-right text-[10.5px] transition ${
+                activeGroupId === g.deck.id
+                  ? "bg-accent-soft font-medium text-accent"
+                  : "text-ink-faint hover:bg-black/[0.04] hover:text-ink-soft"
+              }`}
+            >
+              {groupLabel(g.deck)}
+            </button>
+          ))}
+        </nav>
+      )}
       </div>
 
       {/* 批量操作条：多选后才出现，固定在列表底部，不随滚动跑掉 */}

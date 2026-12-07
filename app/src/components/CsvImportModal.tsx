@@ -14,7 +14,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, ArrowLeft, Check, FileSpreadsheet, Loader2, Upload, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Check, FileDown, FileSpreadsheet, Loader2, Upload, X } from "lucide-react";
 import { api } from "../api";
 import { formatBytes } from "../lib/backup";
 import type {
@@ -102,6 +102,7 @@ export function CsvImportModal({
   const [fallbackNotetype, setFallbackNotetype] = useState("");
   const [plan, setPlan] = useState<ImportOutcome | null>(null);
   const [report, setReport] = useState<ImportReport | null>(null);
+  const [reportSaved, setReportSaved] = useState("");
   const [keepDuplicates, setKeepDuplicates] = useState(false);
   const [busy, setBusy] = useState<"" | "read" | "plan" | "import">("");
   const [error, setError] = useState("");
@@ -115,6 +116,7 @@ export function CsvImportModal({
     setRoles([]);
     setPlan(null);
     setReport(null);
+    setReportSaved("");
     setError("");
     setBusy("");
     setKeepDuplicates(false);
@@ -219,6 +221,7 @@ export function CsvImportModal({
       const out = await api.importCsv(path, mapping, keepDuplicates);
       setReport(out.report);
       setPlan(out);
+      setReportSaved("");
       setStep("done");
       onImported();
     } catch (e) {
@@ -227,6 +230,20 @@ export function CsvImportModal({
       setBusy("");
     }
   }, [path, plan, mapping, keepDuplicates, onImported]);
+
+  const saveReport = useCallback(async () => {
+    if (!report || !path || !dataDir) return;
+    setBusy("read");
+    setError("");
+    try {
+      const saved = await api.exportImportReport(dataDir, path, report);
+      setReportSaved(saved);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }, [report, path, dataDir]);
 
   // 被映射成字段的列数：少于 1 列时不让往下走，后端也会拒
   const fieldCount = roles.filter((r) => r.role === "field").length;
@@ -595,6 +612,20 @@ export function CsvImportModal({
                   {report.cardsSkipped > 0
                     ? "这批内容和库里已有的完全一样，所以什么都没写。想留两份就回到上一步勾「重复的卡片也照样导入」。"
                     : "这个文件映射出来的卡片是空的，没有可写的内容。"}
+                </p>
+              )}
+              <button
+                data-csv-save-report
+                onClick={() => void saveReport()}
+                disabled={busy === "read" || !dataDir}
+                className="flex items-center gap-1 rounded-md border border-line px-2.5 py-1.5 text-[12px] text-ink-soft transition hover:border-[#d8cfc2] disabled:opacity-50"
+              >
+                <FileDown size={13} strokeWidth={1.9} />
+                导出报告 TXT
+              </button>
+              {reportSaved && (
+                <p data-csv-report-path className="break-all text-[11px] text-ink-faint">
+                  已保存到 {reportSaved}
                 </p>
               )}
             </div>

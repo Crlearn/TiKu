@@ -11,6 +11,11 @@ interface Props {
   correct: Set<string>;
   /** 是否显示 A/B/C/D 前缀（卡片级开关） */
   letters: boolean;
+  /**
+   * 「解析并入答案」时传进来：解析会排在答案框内部，
+   * 字号比答案小一档，只做补充说明，不跟答案抢视觉重心。
+   */
+  analysis?: string;
   className?: string;
 }
 
@@ -22,8 +27,16 @@ interface Props {
  *
  * 选项为空时整块消失（题干里已经写了选项的那种题，不该留一个空壳）。
  */
-export function ChoiceView({ options, answerText, correct, letters, className }: Props) {
-  if (!options.length && !answerText) return null;
+export function ChoiceView({
+  options,
+  answerText,
+  correct,
+  letters,
+  analysis = "",
+  className,
+}: Props) {
+  const inlineAnalysis = analysis.trim();
+  if (!options.length && !answerText && !inlineAnalysis) return null;
 
   return (
     <div className={clsx("grid gap-2.5", className)}>
@@ -44,8 +57,10 @@ export function ChoiceView({ options, answerText, correct, letters, className }:
                 {letters && (
                   <span
                     className={clsx(
-                      "mt-[0.28em] w-[1.1em] shrink-0 text-[13px] tabular-nums",
-                      right ? "font-semibold text-[#2f5a50]" : "text-ink-faint",
+                      "mt-[0.2em] grid h-5 w-5 shrink-0 place-items-center rounded-full border text-[12px] font-semibold leading-none tabular-nums",
+                      right
+                        ? "border-[#7fb2a0] text-[#27564a]"
+                        : "border-ink-faint/70 text-ink-soft",
                     )}
                   >
                     {o.letter}
@@ -73,13 +88,33 @@ export function ChoiceView({ options, answerText, correct, letters, className }:
         </ol>
       )}
 
-      {answerText && (
+      {(answerText || inlineAnalysis) && (
         <div
           data-choice-answer={answerText}
-          className="flex items-baseline gap-2.5 rounded-md border border-[#e3d8c8] bg-[#fbf7f1] px-3 py-1.5"
+          className="rounded-md border border-[#e3d8c8] bg-[#fbf7f1] px-3 py-1.5"
         >
-          <span className="shrink-0 text-[11px] tracking-wide text-[#8a6b4f]">答案</span>
-          <span className="min-w-0 flex-1 text-[14.5px] leading-[1.7] text-ink">{answerText}</span>
+          {answerText && (
+            <div className="flex items-baseline gap-2.5">
+              <span className="shrink-0 text-[11px] tracking-wide text-[#8a6b4f]">答案</span>
+              <span className="min-w-0 flex-1 text-[14.5px] leading-[1.7] text-ink">
+                {answerText}
+              </span>
+            </div>
+          )}
+          {inlineAnalysis && (
+            <div
+              data-choice-analysis
+              className={clsx(
+                "border-t border-[#eadfce] pt-1.5",
+                answerText && "mt-1.5",
+              )}
+            >
+              <ContentView
+                source={inlineAnalysis}
+                className="text-[12.5px] leading-[1.75] text-ink-soft"
+              />
+            </div>
+          )}
         </div>
       )}
     </div>

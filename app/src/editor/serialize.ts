@@ -9,14 +9,21 @@
  * 所以这里与 `src-tauri/src/content.rs` 的规则必须逐条对齐，测试里也各写一份。
  */
 
-import { Fragment, type Mark, type Node as PMNode } from "prosemirror-model";
+import { Fragment, Node as PMNode, type Mark } from "prosemirror-model";
 import { MARK_ORDER, parseContent, type MarkName, type OiRegion, type Segment } from "../lib/content";
 import { emptyDoc, schema } from "./schema";
 
 // ---------------- 文字样式 ----------------
 
 /** `<b>` / `<i>` / `<u>`：写进库里的形态，与 `lib/content.ts` 的解析规则一一对应 */
-const MARK_TAG: Record<MarkName, string> = { bold: "b", italic: "i", underline: "u" };
+const MARK_TAG: Record<MarkName, string> = {
+  bold: "b",
+  italic: "i",
+  underline: "u",
+  strike: "s",
+  sup: "sup",
+  sub: "sub",
+};
 
 function marksFrom(names?: MarkName[]): Mark[] {
   return (names ?? []).map((n) => schema.marks[n].create());
@@ -25,7 +32,15 @@ function marksFrom(names?: MarkName[]): Mark[] {
 function markNamesOf(node: PMNode): MarkName[] {
   const names = node.marks
     .map((m) => m.type.name)
-    .filter((n): n is MarkName => n === "bold" || n === "italic" || n === "underline");
+    .filter(
+      (n): n is MarkName =>
+        n === "bold" ||
+        n === "italic" ||
+        n === "underline" ||
+        n === "strike" ||
+        n === "sup" ||
+        n === "sub",
+    );
   return MARK_ORDER.filter((m) => names.includes(m));
 }
 
@@ -324,6 +339,9 @@ export function normalizeTypedMath(doc: PMNode): PMNode {
 // ---------------- 字段值（未知形态）适配 ----------------
 /** 字段值可能是 doc JSON、旧字符串、null，统一转成 doc。 */
 export function valueToDoc(value: unknown): PMNode {
+  // 附题等配置在内存里直接存的是 PMNode（编辑器 onChange 的产物），
+  // 不能当 JSON 解析：它的 `type` 是 NodeType 对象而不是 "doc"，会被误判成空文档
+  if (value instanceof PMNode) return value;
   if (typeof value === "string") return normalizeTypedMath(markerToDoc(value));
   if (value && typeof value === "object") {
     const v = value as { type?: unknown };
@@ -372,27 +390,32 @@ export function docToPreviewSegments(doc: PMNode, budget = 120): PreviewSeg[] {
   let used = 0;
   let done = false;
 
-  const pushText = (raw: string) => {
-    if (done || !raw) return;
-    const flat = raw.replace(/\s+/g, " ");
+  const pushRaw = (text: string) => {
+    if (done || !text) return;
     const room = budget - used;
     if (room <= 0) {
       done = true;
       return;
     }
-    if (flat.length > room) {
-      out.push({ kind: "text", text: flat.slice(0, room) + "…" });
+    if (text.length > room) {
+      out.push({ kind: "text", text: text.slice(0, room) + "…" });
       used = budget;
       done = true;
       return;
     }
-    if (flat === " " && out.length === 0) return; // 开头不要空格
-    out.push({ kind: "text", text: flat });
-    used += flat.length;
+    out.push({ kind: "text", text });
+    used += text.length;
   };
 
-  doc.forEach((block) => {
+  /** 文字原样保留空格；列表预览也要能看见行首缩进 */
+  const pushText = (raw: string) => {
+    pushRaw(raw.replace(/\t/g, " "));
+  };
+
+  doc.forEach((block, _offset, index) => {
     if (done) return;
+    // 段与段之间保留换行，不再压成一个空格
+    if (index > 0) pushRaw("\n");
     if (block.type.name === "math_block") {
       out.push({ kind: "math", latex: String(block.attrs.latex ?? "") });
       used += 2;
@@ -400,7 +423,7 @@ export function docToPreviewSegments(doc: PMNode, budget = 120): PreviewSeg[] {
     }
     if (block.type.name === "code_block") {
       // 列表里只给一行代码的文字，不排 pre——一行标题塞不下整块代码
-      pushText(block.textContent);
+      pushText(block.textContent.replace(/\s+/g, " "));
       used += 2;
       return;
     }
@@ -431,7 +454,6 @@ export function docToPreviewSegments(doc: PMNode, budget = 120): PreviewSeg[] {
           break;
       }
     });
-    pushText(" ");
   });
 
   return out;

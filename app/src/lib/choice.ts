@@ -38,10 +38,9 @@ const ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 /** 字段值 → 标记字符串。字符串按旧数据原样用，对象走 doc 序列化。 */
 export function fieldToMarker(value: unknown): string {
   if (typeof value === "string") return value;
-  if (value && typeof value === "object") {
-    const v = value as { type?: unknown };
-    if (v.type === "doc") return docToMarker(valueToDoc(value));
-  }
+  // 交给 valueToDoc 统一处理：doc JSON 与内存里的 PMNode 都认，
+  // 否则附题这类「刚在编辑器里改过、还没落库」的字段会被当成空值
+  if (value && typeof value === "object") return docToMarker(valueToDoc(value));
   return "";
 }
 
@@ -51,10 +50,48 @@ function letterPrefix(letter: string): RegExp {
   return new RegExp(`^(?:[(（]\\s*${l}\\s*[)）]|${l}\\s*[.．、,，:：)）])\\s*`, "i");
 }
 
-/** 选项原文 → 选项列表。 */
+/**
+ * 行内横排选项的分界标记：前面必须是行首或空白，后面必须跟分隔符。
+ * 只认大写字母，避免把正文里的 `e.` 之类缩写当成分界。
+ */
+const INLINE_MARK_RE = /(^|[\s\u3000])(?:[(（]\s*([A-Z])\s*[)）]|([A-Z])\s*[.．、:：)）])\s*/g;
+
+/**
+ * 一行里写了多个选项时（`A. 甲  B. 乙  C. 丙`）拆成多段。
+ * 至少要两个标记且字母整体递增才拆；否则保持原样，交给「一行一个选项」的旧规则。
+ */
+function splitInlineOptions(line: string): string[] {
+  const marks: { at: number; letter: string }[] = [];
+  INLINE_MARK_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = INLINE_MARK_RE.exec(line))) {
+    const lead = m[1] ?? "";
+    const letter = (m[2] ?? m[3] ?? "").toUpperCase();
+    if (letter) marks.push({ at: m.index + lead.length, letter });
+  }
+  if (marks.length < 2) return [line];
+  for (let i = 1; i < marks.length; i += 1) {
+    if (marks[i].letter <= marks[i - 1].letter) return [line];
+  }
+
+  const out: string[] = [];
+  if (marks[0].at > 0) {
+    const head = line.slice(0, marks[0].at).trim();
+    if (head) out.push(head);
+  }
+  marks.forEach((mk, i) => {
+    const end = i + 1 < marks.length ? marks[i + 1].at : line.length;
+    const seg = line.slice(mk.at, end).trim();
+    if (seg) out.push(seg);
+  });
+  return out;
+}
+
+/** 选项原文 → 选项列表。竖排一行一个，横排 `A. 甲 B. 乙` 也能拆。 */
 export function splitOptions(raw: string): ChoiceOption[] {
   const lines = raw
     .split("\n")
+    .flatMap((line) => splitInlineOptions(line.trim()))
     .map((s) => s.replace(/\s+$/, "").replace(/^\s+/, ""))
     // 全空行、只有公式分隔的行都算空
     .filter((s) => s.length > 0);
@@ -64,6 +101,19 @@ export function splitOptions(raw: string): ChoiceOption[] {
     const text = line.replace(letterPrefix(letter), "");
     return { letter, text: text.trim() ? text : line };
   });
+}
+
+/**
+ * 选项乱序：只改展示顺序，字母跟着选项文字走。
+ * 这样解析里写的「B 项」仍然指同一段内容，重排后也对得上。
+ */
+export function shuffleOptions(options: ChoiceOption[]): ChoiceOption[] {
+  const out = [...options];
+  for (let i = out.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
 }
 
 /** 答案前缀：`答案：` / `正确答案:` / `参考答案 ` */
@@ -113,12 +163,18 @@ export interface ChoiceConfig {
   letters: boolean;
   /** 解析并进答案区，不单独成框（默认关 = 单独成框） */
   analysisInline: boolean;
+  /** 每次显示时把选项顺序打乱（默认关；字母跟着选项走） */
+  shuffle: boolean;
+  /** 知识卡的附题等卡片级数据；读配置时原样保留，别被默认值吃掉 */
+  [key: string]: unknown;
 }
 
 export function readConfig(config: Record<string, unknown> | null | undefined): ChoiceConfig {
   const c = config ?? {};
   return {
+    ...c,
     letters: c.letters !== false,
     analysisInline: c.analysisInline === true,
+    shuffle: c.shuffle === true,
   };
 }
