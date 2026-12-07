@@ -239,8 +239,8 @@ pub fn to_source(path: &Path, map: &Mapping) -> Result<Source, String> {
         } else {
             type_label.to_string()
         };
-        let cloze = looks_cloze(&type_name);
-        let ty = if cloze { "CLOZE" } else { "QA" };
+        let ty = notetype_type(&type_name);
+        let cloze = ty == "CLOZE";
 
         let mut fields = Map::new();
         let mut has_content = false;
@@ -266,7 +266,7 @@ pub fn to_source(path: &Path, map: &Mapping) -> Result<Source, String> {
                 "fields": field_cols.iter().enumerate()
                     .map(|(i, (_, n))| json!({ "name": n, "order": i as i64 }))
                     .collect::<Vec<_>>(),
-                "templates": templates_for(&field_cols, cloze),
+                "templates": templates_for(&field_cols, ty),
             }));
         }
         let notetype_id = note_index[&(type_name.clone(), ty.to_string())].clone();
@@ -578,9 +578,21 @@ fn role_of_header(name: &str) -> Role {
     }
 }
 
-/// 题型名里带「填空」或 cloze 的按填空题处理，其余按问答。
-fn looks_cloze(name: &str) -> bool {
-    name.contains("填空") || name.to_lowercase().contains("cloze")
+/// 题型名 → 本机的 notetype.type。
+///
+/// 认得出「填空 / 选择题 / 正反面」就用原生类型，其余按问答处理。
+/// 这样 CSV 里写「选择题」能复用本机的选择题题型，而不是另建一个同名问答。
+pub(crate) fn notetype_type(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    if name.contains("填空") || lower.contains("cloze") {
+        "CLOZE"
+    } else if name.contains("选择") || lower.contains("choice") {
+        "CHOICE"
+    } else if name.contains("正反面") || name.contains("笔记") || lower == "note" {
+        "NOTE"
+    } else {
+        "QA"
+    }
 }
 
 fn split_tags(s: &str) -> Vec<String> {
@@ -592,9 +604,9 @@ fn split_tags(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn templates_for(field_cols: &[(usize, String)], cloze: bool) -> Value {
+fn templates_for(field_cols: &[(usize, String)], ty: &str) -> Value {
     let first = &field_cols[0].1;
-    if cloze {
+    if ty == "CLOZE" {
         // 填空题只有一套正反面：遮哪一组由复习单元决定，模板不用分
         return json!([{
             "name": "填空",
@@ -602,20 +614,28 @@ fn templates_for(field_cols: &[(usize, String)], cloze: bool) -> Value {
             "back": format!("{{{{cloze:{first}}}}}"),
         }]);
     }
-    let back: Vec<String> = field_cols.iter().skip(1).map(|(_, n)| n.clone()).collect();
-    let back = if back.is_empty() {
-        vec![first.clone()]
+    // 选择题的原生背面只放「题干 + 选项」，答案与解析由界面按字段单独渲染；
+    // 其余题型（问答 / 笔记）仍把后续字段依次拼到背面。
+    let back = if ty == "CHOICE" && field_cols.len() > 1 {
+        let options = &field_cols[1].1;
+        format!("{{{{{first}}}}}\n\n{{{{{options}}}}}")
     } else {
-        back
+        let names: Vec<String> = field_cols.iter().skip(1).map(|(_, n)| n.clone()).collect();
+        let names = if names.is_empty() {
+            vec![first.clone()]
+        } else {
+            names
+        };
+        names
+            .iter()
+            .map(|n| format!("{{{{{n}}}}}"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
     };
     json!([{
         "name": "卡片 1",
         "front": format!("{{{{{first}}}}}"),
-        "back": back
-            .iter()
-            .map(|n| format!("{{{{{n}}}}}"))
-            .collect::<Vec<_>>()
-            .join("\n\n"),
+        "back": back,
     }])
 }
 
@@ -691,7 +711,7 @@ impl DeckBuilder {
 /// `$…$` 行内公式、`$$…$$` 独立公式、` ``` ` 围栏代码块、
 /// `![alt](asset:id?w=N)` 图片、`{{cN::答案::提示}}` 填空。样式（颜色/字号/
 /// 上下标）在 CSV 里本来就已经没了，无从还原。
-fn marker_to_doc(text: &str, cloze: bool) -> Value {
+pub(crate) fn marker_to_doc(text: &str, cloze: bool) -> Value {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut blocks: Vec<Value> = Vec::new();
     let mut i = 0;
@@ -1203,6 +1223,58 @@ mod tests {
     }
 
     #[test]
+    fn choice_label_gets_native_choice_notetype() {
+        let body = "卡组,类型,题干,选项,答案,解析\n\
+                    A,选择题,Q,\"A. 1\nB. 2\",B,因为\n";
+        let p = write_tmp("e.csv", body);
+        let map = Mapping {
+            delimiter: ",".to_string(),
+            has_header: true,
+            columns: vec![
+                Role::Deck,
+                Role::Type,
+                Role::Field { name: "题干".into() },
+                Role::Field { name: "选项".into() },
+                Role::Field { name: "答案".into() },
+                Role::Field { name: "解析".into() },
+            ],
+            default_deck: None,
+            default_notetype: None,
+        };
+        let src = to_source(&p, &map).unwrap();
+        let (_, notes, _) = src.parts();
+        let note = &notes[0];
+        assert_eq!(note["type"], "CHOICE");
+        assert_eq!(note["templates"][0]["front"], "{{题干}}");
+        assert_eq!(note["templates"][0]["back"], "{{题干}}\n\n{{选项}}");
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn note_label_gets_native_note_notetype() {
+        let body = "卡组,类型,正面,背面\nA,正反面,F,B\n";
+        let p = write_tmp("f.csv", body);
+        let map = Mapping {
+            delimiter: ",".to_string(),
+            has_header: true,
+            columns: vec![
+                Role::Deck,
+                Role::Type,
+                Role::Field { name: "正面".into() },
+                Role::Field { name: "背面".into() },
+            ],
+            default_deck: None,
+            default_notetype: None,
+        };
+        let src = to_source(&p, &map).unwrap();
+        let (_, notes, _) = src.parts();
+        let note = &notes[0];
+        assert_eq!(note["type"], "NOTE");
+        assert_eq!(note["templates"][0]["back"], "{{背面}}");
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
     fn duplicate_field_names_are_kept_apart() {
         let body = "卡组,正面,正面\nA,1,2\n";
         let p = write_tmp("d.csv", body);
@@ -1227,8 +1299,7 @@ mod tests {
 
     #[test]
     fn non_utf8_file_is_rejected_with_actionable_hint() {
-        let dir = std::env::temp_dir().join(format!("tiku-csv-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testutil::TempDir::new("tiku-csv");
         let p = dir.join("gbk.csv");
         // 「卡组」的 GBK 字节，不是合法 UTF-8
         fs::write(&p, [0xBF, 0xA8, 0xD7, 0xE9, b',', b'a', b'\n']).unwrap();
@@ -1267,7 +1338,8 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir.join("tiku.db")).expect("open db");
+        let mut db = crate::db::Db::open(&dir.join("tiku.db")).expect("open db");
+        db.2 = Some(dir.clone());
         (db, dir)
     }
 
@@ -1391,6 +1463,76 @@ mod tests {
             .unwrap();
         assert!(raw.contains("小于等于"), "{raw}");
         assert!(raw.contains("\"cloze\""), "{raw}");
+
+        drop(conn);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn choice_csv_reuses_native_notetype() {
+        let body = "卡组,类型,题干,选项,答案,解析\n\
+                    A,选择题,1+1=?,\"A. 1\nB. 2\",B,因为\n";
+        let p = write_tmp("choice.csv", body);
+        let map = map_of(vec![
+            Role::Deck,
+            Role::Type,
+            Role::Field { name: "题干".into() },
+            Role::Field { name: "选项".into() },
+            Role::Field { name: "答案".into() },
+            Role::Field { name: "解析".into() },
+        ]);
+
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let out = import(&conn, &p, &map, false).unwrap();
+        assert_eq!(out.report.cards_added, 1);
+        assert_eq!(out.report.notetypes_created, 0, "应复用本机的选择题题型");
+
+        let ty: String = conn
+            .query_row(
+                "SELECT n.type FROM card c JOIN notetype n ON n.id = c.notetype_id
+                  WHERE c.deleted = 0 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ty, "CHOICE");
+
+        drop(conn);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn note_csv_reuses_native_notetype() {
+        let body = "卡组,类型,正面,背面,解析\nA,正反面,标题,正文,备注\n";
+        let p = write_tmp("note.csv", body);
+        let map = map_of(vec![
+            Role::Deck,
+            Role::Type,
+            Role::Field { name: "正面".into() },
+            Role::Field { name: "背面".into() },
+            Role::Field { name: "解析".into() },
+        ]);
+
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let out = import(&conn, &p, &map, false).unwrap();
+        assert_eq!(out.report.cards_added, 1);
+        assert_eq!(out.report.notetypes_created, 0, "应复用本机的正反面题型");
+
+        let ty: String = conn
+            .query_row(
+                "SELECT n.type FROM card c JOIN notetype n ON n.id = c.notetype_id
+                  WHERE c.deleted = 0 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ty, "NOTE");
 
         drop(conn);
         drop(db);

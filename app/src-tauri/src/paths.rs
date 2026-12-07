@@ -330,10 +330,20 @@ fn ensure_pin(_dir: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    fn temp_base(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tiku-paths-{tag}-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_base(tag: &str) -> crate::testutil::TempDir {
+        crate::testutil::TempDir::new(&format!("tiku-paths-{tag}"))
+    }
+
+    /// Windows 上刚建完就递归删除，偶尔会撞上「目录不是空的」（杀毒 / 索引器短暂持有句柄）。
+    /// 这不是被测行为，重试几次，别让环境噪声把断言弄红。
+    fn cleanup(dir: &Path) {
+        for _ in 0..5 {
+            if fs::remove_dir_all(dir).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("清理临时目录失败：{}", dir.display());
     }
 
     #[test]
@@ -379,7 +389,7 @@ mod tests {
         assert_eq!(source, Source::Standard);
         assert!(warning.is_none(), "没有旧库、没有位置文件是首次安装，不该报警");
 
-        fs::remove_dir_all(base).unwrap();
+        cleanup(&base);
     }
 
     #[test]

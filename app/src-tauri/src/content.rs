@@ -41,12 +41,15 @@ fn escape_text(text: &str) -> String {
     text.replace('$', "\\$")
 }
 
-/// 文字样式 mark → 标签名。规范顺序 bold / italic / underline，往返才稳定
+/// 文字样式 mark → 标签名。规范顺序 bold / italic / underline / strike / sup / sub，往返才稳定
 fn mark_tag(name: &str) -> Option<&'static str> {
     match name {
         "bold" => Some("b"),
         "italic" => Some("i"),
         "underline" => Some("u"),
+        "strike" => Some("s"),
+        "sup" => Some("sup"),
+        "sub" => Some("sub"),
         _ => None,
     }
 }
@@ -55,7 +58,11 @@ fn mark_rank(tag: &str) -> usize {
     match tag {
         "b" => 0,
         "i" => 1,
-        _ => 2,
+        "u" => 2,
+        "s" => 3,
+        "sup" => 4,
+        "sub" => 5,
+        _ => 6,
     }
 }
 
@@ -705,5 +712,18 @@ mod tests {
     fn dollar_in_text_is_escaped() {
         let d = doc(vec![para(vec![text("价格 $5 元")])]);
         assert_eq!(to_marker(&d, -1, true), "价格 \\$5 元");
+    }
+
+    #[test]
+    fn new_marks_become_tags() {
+        let d = doc(vec![para(vec![
+            json!({ "type": "text", "text": "下标", "marks": [{ "type": "sub" }] }),
+            json!({ "type": "text", "text": "删除", "marks": [{ "type": "strike" }] }),
+            json!({ "type": "text", "text": "上标", "marks": [{ "type": "sup" }] }),
+        ])]);
+        assert_eq!(
+            to_marker(&d, -1, true),
+            "<sub>下标</sub><s>删除</s><sup>上标</sup>"
+        );
     }
 }

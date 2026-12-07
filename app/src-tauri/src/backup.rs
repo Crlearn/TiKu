@@ -1217,10 +1217,8 @@ pub fn restore_from(
 mod tests {
     use super::*;
 
-    fn temp_base(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tiku-backup-{tag}-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_base(tag: &str) -> crate::testutil::TempDir {
+        crate::testutil::TempDir::new(&format!("tiku-backup-{tag}"))
     }
 
     #[test]
@@ -1356,7 +1354,7 @@ mod tests {
         assert_eq!(v["format"], "tiku-json");
         assert_eq!(v["cards"].as_array().unwrap().len(), 1);
         assert_eq!(v["decks"].as_array().unwrap().len(), 1);
-        assert_eq!(v["notetypes"].as_array().unwrap().len(), 4);
+        assert_eq!(v["notetypes"].as_array().unwrap().len(), 5);
         assert!(!v["reviews"].as_array().unwrap().is_empty(), "复习记录没带出来");
         // 字段原样保留（字符串形态的旧数据也不动）
         assert_eq!(v["cards"][0]["fields"]["正面"], "甲");

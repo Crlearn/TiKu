@@ -1,10 +1,16 @@
+use std::fs;
+use std::path::Path;
+
 use crate::consolidate;
 use crate::db::{self, CardSummary, Db, DeckNode, DeckStats, NotetypeInfo};
 use crate::guard;
 use crate::review;
 use crate::search;
+use crate::snapshot;
 use crate::srs;
+use crate::template;
 use serde::Serialize;
+use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Emitter, State};
 
 fn lock<'a>(
@@ -31,6 +37,7 @@ pub fn create_deck(
 
 /// 卡片列表。`tag` / `notetype_type` 为筛选条件（null = 不限），
 /// `sort` 为排序（manual / due / created / updated / wrong / difficulty，未知回落到 manual）。
+/// `include_children = true` 时按卡组子树取卡（父组页用），默认只取直属卡。
 #[tauri::command]
 pub fn list_cards(
     db: State<Db>,
@@ -38,6 +45,7 @@ pub fn list_cards(
     tag: Option<String>,
     notetype_type: Option<String>,
     sort: Option<String>,
+    include_children: Option<bool>,
 ) -> Result<Vec<CardSummary>, String> {
     let conn = lock(&db)?;
     let filter = db::CardFilter {
@@ -45,6 +53,8 @@ pub fn list_cards(
         tag,
         notetype_type,
         sort,
+        include_children: include_children.unwrap_or(false),
+        ..Default::default()
     };
     db::list_cards_filtered(&conn, &filter).map_err(|e| e.to_string())
 }
@@ -67,6 +77,98 @@ pub fn create_card(
 pub fn list_notetypes(db: State<Db>) -> Result<Vec<NotetypeInfo>, String> {
     let conn = lock(&db)?;
     db::list_notetypes(&conn).map_err(|e| e.to_string())
+}
+
+/// 模板编辑器的实时预览结果。`sample = "placeholder"` 表示库里还没有这种题型的卡，
+/// 预览用的是字段名占位串，界面要提醒用户「示例内容」。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplatePreview {
+    pub front: String,
+    pub back: String,
+    pub warnings: Vec<String>,
+    pub sample: String,
+}
+
+fn find_notetype(conn: &rusqlite::Connection, id: &str) -> Result<NotetypeInfo, String> {
+    db::list_notetypes(conn)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|n| n.id == id)
+        .ok_or_else(|| "题型不存在或已删除".to_string())
+}
+
+/// 用正在编辑的 front/back 覆盖指定模板，其余模板原样保留。
+fn merged_templates(old: &Value, ord: i64, front: &str, back: &str) -> Result<Value, String> {
+    let mut arr = old
+        .as_array()
+        .ok_or_else(|| "题型没有模板数组".to_string())?
+        .clone();
+    let i = usize::try_from(ord).map_err(|_| "模板序号无效".to_string())?;
+    if i >= arr.len() {
+        return Err("模板序号越界".into());
+    }
+    arr[i]["front"] = json!(front);
+    arr[i]["back"] = json!(back);
+    Ok(Value::Array(arr))
+}
+
+/// 预览用的字段：优先拿该题型最近一张真卡；没有卡就按字段名造占位串。
+fn preview_fields(conn: &rusqlite::Connection, nt: &NotetypeInfo) -> Result<(Value, String), String> {
+    if let Some(raw) = db::sample_card_fields(conn, &nt.id).map_err(|e| e.to_string())? {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            return Ok((v, "real".into()));
+        }
+    }
+    let mut map = Map::new();
+    if let Some(fields) = nt.fields.as_array() {
+        for f in fields {
+            if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
+                map.insert(name.to_string(), json!(format!("〔{name}〕")));
+            }
+        }
+    }
+    Ok((Value::Object(map), "placeholder".into()))
+}
+
+#[tauri::command]
+pub fn template_preview(
+    db: State<Db>,
+    notetype_id: String,
+    ord: i64,
+    front: String,
+    back: String,
+) -> Result<TemplatePreview, String> {
+    let conn = lock(&db)?;
+    let nt = find_notetype(&conn, &notetype_id)?;
+    let templates = merged_templates(&nt.templates, ord, &front, &back)?;
+    let (fields, sample) = preview_fields(&conn, &nt)?;
+    let sides = template::render_card_sides(&fields, &templates, ord, -1);
+    Ok(TemplatePreview {
+        front: sides.front,
+        back: sides.back,
+        warnings: sides.warnings,
+        sample,
+    })
+}
+
+/// 保存现有题型的模板正反面，回传渲染期发现的问题（不阻塞保存）。
+#[tauri::command]
+pub fn update_notetype_templates(
+    db: State<Db>,
+    notetype_id: String,
+    templates: Value,
+) -> Result<Vec<String>, String> {
+    let conn = lock(&db)?;
+    db::update_notetype_templates(&conn, &notetype_id, &templates).map_err(|e| e.to_string())?;
+    let nt = find_notetype(&conn, &notetype_id)?;
+    let (fields, _) = preview_fields(&conn, &nt)?;
+    let mut warnings = Vec::new();
+    let count = templates.as_array().map_or(0, Vec::len);
+    for ord in 0..count as i64 {
+        warnings.extend(template::render_card_sides(&fields, &templates, ord, -1).warnings);
+    }
+    Ok(warnings)
 }
 
 #[tauri::command]
@@ -94,6 +196,13 @@ pub fn move_deck(db: State<Db>, id: String, parent_id: Option<String>) -> Result
     db::move_deck(&conn, &id, parent_id.as_deref()).map_err(|e| e.to_string())
 }
 
+/// 插到某个卡组前面，成为它的同级兄弟（拖到行上沿时用）。
+#[tauri::command]
+pub fn reorder_deck_before(db: State<Db>, id: String, before: String) -> Result<(), String> {
+    let conn = lock(&db)?;
+    db::reorder_deck_before(&conn, &id, &before).map_err(|e| e.to_string())
+}
+
 /// 折叠/展开卡组。界面状态但存在库里：换机器后「哪些组是收起的」跟着走。
 #[tauri::command]
 pub fn set_deck_collapsed(db: State<Db>, id: String, collapsed: bool) -> Result<(), String> {
@@ -111,6 +220,22 @@ pub fn update_card(
 ) -> Result<(), String> {
     let conn = lock(&db)?;
     db::update_card_with_config(&conn, &id, fields, tags, config).map_err(|e| e.to_string())
+}
+
+/// 编辑卡片时换题型。前端已按字段顺序搬好字段，后端在单事务里改 notetype_id、
+/// 对齐复习单元并重建全文索引；目标题型不存在则直接报错。
+#[tauri::command]
+pub fn change_card_notetype(
+    db: State<Db>,
+    id: String,
+    notetype_id: String,
+    fields: serde_json::Value,
+    tags: Vec<String>,
+    config: serde_json::Value,
+) -> Result<(), String> {
+    let conn = lock(&db)?;
+    db::change_card_notetype(&conn, &id, &notetype_id, fields, tags, config)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -135,6 +260,85 @@ pub fn set_cards_suspended(
 ) -> Result<usize, String> {
     let conn = lock(&db)?;
     db::set_cards_suspended(&conn, &ids, suspended).map_err(|e| e.to_string())
+}
+
+/// 手动改到期。`due_at` 是毫秒时间戳（前端把 datetime-local 转成北京时间零点）。
+/// 只动 due_date，不动其它调度列，也不写复习日志。
+#[tauri::command]
+pub fn set_cards_due(
+    db: State<Db>,
+    ids: Vec<String>,
+    due_at: i64,
+) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::set_cards_due(&conn, &ids, due_at).map_err(|e| e.to_string())
+}
+
+/// 重置进度：调度退回新卡初值，复习日志保留。
+#[tauri::command]
+pub fn reset_cards_progress(db: State<Db>, ids: Vec<String>) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::reset_cards_progress(&conn, &ids).map_err(|e| e.to_string())
+}
+
+// ---------------- 撤销栈：行级快照 ----------------
+// 前端每做一步可撤销的操作，先 `snapshot_*` 存前像，做完再存一次后像；
+// 撤销 / 重做就是把对应的一份原样写回去。语义全在前端，这里只搬列值。
+
+/// 取这几张卡的整行状态（含全部复习单元）与整张标签表
+#[tauri::command]
+pub fn snapshot_cards(db: State<Db>, ids: Vec<String>) -> Result<snapshot::CardSnapshot, String> {
+    let conn = lock(&db)?;
+    snapshot::snapshot_cards(&conn, &ids)
+}
+
+/// 把卡片写回某份快照。`expect` 是这一步的「后像」：复习单元跟它对不上
+/// 说明撤销点之后又被评分了，那些单元原地保留，不拿旧值盖掉复习进度。
+#[tauri::command]
+pub fn restore_cards(
+    db: State<Db>,
+    snap: snapshot::CardSnapshot,
+    expect: Option<snapshot::CardSnapshot>,
+) -> Result<usize, String> {
+    let mut conn = lock(&db)?;
+    snapshot::restore_cards(&mut conn, &snap, expect.as_ref())
+}
+
+/// 贴了某个标签的活卡 id（撤销改标签名 / 删标签要按这个范围拍快照）
+#[tauri::command]
+pub fn cards_with_tag(db: State<Db>, tag: String) -> Result<Vec<String>, String> {
+    let conn = lock(&db)?;
+    snapshot::card_ids_with_tag(&conn, &tag)
+}
+
+/// 取整棵卡组树（含软删行，撤销「删卡组」要靠它们复活）
+#[tauri::command]
+pub fn snapshot_decks(db: State<Db>) -> Result<Vec<snapshot::DeckState>, String> {
+    let conn = lock(&db)?;
+    snapshot::snapshot_decks(&conn)
+}
+
+#[tauri::command]
+pub fn restore_decks(db: State<Db>, decks: Vec<snapshot::DeckState>) -> Result<usize, String> {
+    let mut conn = lock(&db)?;
+    snapshot::restore_decks(&mut conn, &decks)
+}
+
+#[tauri::command]
+pub fn snapshot_tags(db: State<Db>) -> Result<Vec<snapshot::TagState>, String> {
+    let conn = lock(&db)?;
+    snapshot::snapshot_tags(&conn)
+}
+
+/// `drop_ids` = 这一步新建的标签，撤销时立碑
+#[tauri::command]
+pub fn restore_tags(
+    db: State<Db>,
+    tags: Vec<snapshot::TagState>,
+    drop_ids: Vec<String>,
+) -> Result<usize, String> {
+    let mut conn = lock(&db)?;
+    snapshot::restore_tags(&mut conn, &tags, &drop_ids)
 }
 
 /// 回收站：软删的卡组与卡片（跟卡组一起删的卡归到卡组那一行）。
@@ -233,6 +437,39 @@ pub fn delete_tag(db: State<Db>, tag: String) -> Result<usize, String> {
     db::delete_tag(&conn, &tag).map_err(|e| e.to_string())
 }
 
+/// 批量删除标签：整批一个事务，全部留墓碑并从所有卡上摘掉。返回被改动的卡片数。
+#[tauri::command]
+pub fn delete_tags(db: State<Db>, tags: Vec<String>) -> Result<usize, String> {
+    let conn = lock(&db)?;
+    db::delete_tags(&conn, &tags).map_err(|e| e.to_string())
+}
+
+/// 新建空标签；已有同名活跃标签时直接返回它（幂等）。
+#[tauri::command]
+pub fn create_tag(db: State<Db>, name: String) -> Result<db::TagStat, String> {
+    let conn = lock(&db)?;
+    db::create_tag(&conn, &name).map_err(|e| e.to_string())
+}
+
+/// 改标签颜色，传空串恢复默认。
+#[tauri::command]
+pub fn set_tag_color(db: State<Db>, id: String, color: String) -> Result<bool, String> {
+    let conn = lock(&db)?;
+    db::set_tag_color(&conn, &id, &color).map_err(|e| e.to_string())
+}
+
+/// 标签拖排序：插到 prev 与 next 之间。
+#[tauri::command]
+pub fn reorder_tag(
+    db: State<Db>,
+    id: String,
+    prev: Option<String>,
+    next: Option<String>,
+) -> Result<bool, String> {
+    let conn = lock(&db)?;
+    db::reorder_tag(&conn, &id, prev.as_deref(), next.as_deref()).map_err(|e| e.to_string())
+}
+
 // ---------------- 复习引擎 ----------------
 
 /// 今日限额与进度。`deck_id` 为 None 时统计全库。
@@ -262,6 +499,13 @@ pub fn review_efficiency(
 ) -> Result<Vec<review::EfficiencyPoint>, String> {
     let conn = lock(&db)?;
     review::efficiency(&conn, days).map_err(|e| e.to_string())
+}
+
+/// 公考模块统计：按一级卡组聚合卡片量、复习量、保持率与错题量。
+#[tauri::command]
+pub fn module_stats(db: State<Db>, days: i64) -> Result<Vec<review::ModuleStat>, String> {
+    let conn = lock(&db)?;
+    review::module_stats(&conn, days.clamp(0, 3650)).map_err(|e| e.to_string())
 }
 
 /// 限额的生效值与来历。界面要显示「当前生效 20 · 继承自「资料分析」」，
@@ -335,7 +579,7 @@ pub fn set_deck_limits(
     Ok(())
 }
 
-/// 构建复习队列。mode: new / review / mixed
+/// 构建复习队列。mode: new / review / mixed / sprint
 #[tauri::command]
 pub fn review_queue(
     db: State<Db>,
@@ -346,6 +590,7 @@ pub fn review_queue(
         "new" => review::QueueMode::New,
         "review" => review::QueueMode::Review,
         "mixed" => review::QueueMode::Mixed,
+        "sprint" => review::QueueMode::Sprint,
         other => return Err(format!("未知队列模式: {other}")),
     };
     let conn = lock(&db)?;
@@ -368,6 +613,19 @@ pub fn quiz_queue(
 ) -> Result<Vec<review::QueueItem>, String> {
     let conn = lock(&db)?;
     review::build_quiz_queue(&conn, deck_ids.as_deref(), count).map_err(|e| e.to_string())
+}
+
+/// 举一反三：按标签从全库抽题（排除当前卡），评分口径与随机测验一致。
+#[tauri::command]
+pub fn tag_quiz_queue(
+    db: State<Db>,
+    tag: String,
+    exclude_card_id: Option<String>,
+    count: i64,
+) -> Result<Vec<review::QueueItem>, String> {
+    let conn = lock(&db)?;
+    review::build_tag_quiz_queue(&conn, &tag, exclude_card_id.as_deref(), count)
+        .map_err(|e| e.to_string())
 }
 
 /// 测验面板的池子计数：给定卡组（各含子树）里未删卡片总数，供前端显示「可选 X 张」。
@@ -544,6 +802,35 @@ pub fn read_wps_clipboard_math() -> Result<Option<String>, String> {
     }
 }
 
+/// 读剪贴板里的截图，编码成 PNG 返回。
+///
+/// 只在用户点「读剪贴板图」时调用一次，**不做后台监听**——常驻监听既费电，
+/// 也会在用户只是复制文字时误触发。剪贴板里没有位图就报错，前端按提示处理。
+#[tauri::command]
+pub fn read_clipboard_image() -> Result<tauri::ipc::Response, String> {
+    #[cfg(windows)]
+    {
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|e| format!("打开剪贴板失败：{e}"))?;
+        let img = clipboard
+            .get_image()
+            .map_err(|_| "剪贴板里没有图片，先截图或复制一张图".to_string())?;
+        let width = u32::try_from(img.width).map_err(|_| "剪贴板图片宽度异常".to_string())?;
+        let height = u32::try_from(img.height).map_err(|_| "剪贴板图片高度异常".to_string())?;
+        let rgba = image::RgbaImage::from_raw(width, height, img.bytes.into_owned())
+            .ok_or_else(|| "剪贴板图片数据不完整".to_string())?;
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .map_err(|e| format!("编码剪贴板图片失败：{e}"))?;
+        Ok(tauri::ipc::Response::new(out.into_inner()))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("当前平台不支持读取剪贴板图片".into())
+    }
+}
+
 /// 收一张图片，落进 `<data>/media`，返回卡片里引用的 id。
 ///
 /// 走 **raw 通道**：前端 `invoke("save_media", bytes)` 把整块字节当请求体直接发过来
@@ -568,6 +855,12 @@ pub fn read_media(id: String) -> Result<tauri::ipc::Response, String> {
     crate::media::read_bytes(&crate::media::media_dir(), &id).map(tauri::ipc::Response::new)
 }
 
+/// 读列表用缩略图；没有就现场生成。老库第一次翻到时会有一次解码开销。
+#[tauri::command]
+pub fn read_media_thumb(id: String) -> Result<tauri::ipc::Response, String> {
+    crate::media::thumb_bytes(&crate::media::media_dir(), &id).map(tauri::ipc::Response::new)
+}
+
 /// 媒体库垃圾回收。`apply = false` 只预览，界面先报数再让用户确认清理。
 #[tauri::command]
 pub fn media_gc(db: State<Db>, apply: bool) -> Result<crate::media::GcResult, String> {
@@ -584,6 +877,119 @@ pub fn export_preview(
 }
 
 // ---------------- 数据出口：备份与导出 ----------------
+
+// ---------------- 同步版本语言（P1-11） ----------------
+
+/// 本机的握手令牌：设备 id、schema 版本、应用版本、lamport 计数。
+#[tauri::command]
+pub fn sync_local_token(db: State<Db>) -> Result<crate::sync::VersionToken, String> {
+    let conn = lock(&db)?;
+    crate::sync::local_token(&conn).map_err(|e| e.to_string())
+}
+
+/// 把卡打成 Anki 旧版 `.apkg`（含媒体、公式、填空）。
+#[tauri::command]
+pub fn export_apkg(
+    db: State<Db>,
+    deck_id: Option<String>,
+) -> Result<crate::anki_export::ApkgExportResult, String> {
+    let conn = lock(&db)?;
+    let dir = crate::data_dir();
+    crate::anki_export::export_apkg(&conn, &dir, deck_id.as_deref())
+}
+
+/// 未来 N 天的到期预测：每天一个点，用于学习页的柱状图。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DueForecastPoint {
+    /// YYYY-MM-DD（本地时区）
+    pub date: String,
+    pub count: i64,
+}
+
+#[tauri::command]
+pub fn due_forecast(db: State<Db>, days: Option<i64>) -> Result<Vec<DueForecastPoint>, String> {
+    let conn = lock(&db)?;
+    let days = days.unwrap_or(14).clamp(1, 60);
+    let rows = conn
+        .prepare(
+            "SELECT strftime('%Y-%m-%d', due_date / 1000, 'unixepoch', 'localtime') AS day,
+                    COUNT(*) AS n
+             FROM review
+             WHERE deleted = 0 AND suspended = 0 AND state != 'new'
+               AND due_date >= ?1 AND due_date < ?2
+             GROUP BY day ORDER BY day",
+        )
+        .and_then(|mut s| {
+            let now = crate::db::now_ms();
+            let end = now + days * 24 * 60 * 60 * 1000;
+            let it = s.query_map(rusqlite::params![now, end], |r| {
+                Ok(DueForecastPoint {
+                    date: r.get(0)?,
+                    count: r.get(1)?,
+                })
+            })?;
+            it.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+/// 按卡合并预检：只算差异，不写库。
+#[tauri::command]
+pub fn sync_inspect(
+    db: State<Db>,
+    path: String,
+) -> Result<crate::sync_merge::MergePlan, String> {
+    let conn = lock(&db)?;
+    crate::sync_merge::inspect(&conn, Path::new(&path))
+}
+
+/// 按卡合并执行：单事务，冲突留快照。
+#[tauri::command]
+pub fn sync_apply(
+    db: State<Db>,
+    path: String,
+) -> Result<crate::sync_merge::MergeResult, String> {
+    let mut conn = lock(&db)?;
+    let backup_dir = crate::data_dir().join("backups");
+    crate::sync_merge::apply(&mut conn, Path::new(&path), &backup_dir)
+}
+
+/// 校验一个 `.tiku` 包的同步令牌是否兼容本机。
+#[tauri::command]
+pub fn sync_check_pack(
+    db: State<Db>,
+    path: String,
+) -> Result<crate::sync::Handshake, String> {
+    let conn = lock(&db)?;
+    let token = crate::sync::token_from_pack(Path::new(&path))?;
+    crate::sync::check_handshake(&conn, &token).map_err(|e| e.to_string())
+}
+
+/// 前端 ErrorBoundary 捕获到的渲染错误写进日志。
+#[tauri::command]
+pub fn report_frontend_error(message: String, stack: Option<String>) {
+    crate::obs::error(
+        "frontend",
+        &format!(
+            "{}{}",
+            message,
+            stack.map(|s| format!(" | {s}")).unwrap_or_default()
+        ),
+    );
+}
+
+/// 导出诊断包（日志 + 版本 + 最近错误，不含题库内容）。
+#[tauri::command]
+pub fn export_diagnostics(
+    db: State<Db>,
+    dir: String,
+) -> Result<crate::obs::DiagnosticsResult, String> {
+    // 拿一次连接是为了确保库没被锁死时再导出；schema 版本是常量，不用读库
+    let _conn = lock(&db)?;
+    crate::obs::export_diagnostics(&dir, crate::guard::SCHEMA_VERSION)
+}
 
 /// 默认备份目录：`<data>/backups`（跟着数据库走，整个 TiKu 文件夹拷走就全带上了）
 #[tauri::command]
@@ -614,6 +1020,12 @@ pub fn backup_now(
 #[tauri::command]
 pub fn list_backups(dir: String) -> Vec<crate::backup::BackupEntry> {
     crate::backup::list_backups(std::path::Path::new(&dir))
+}
+
+/// 把界面生成的文本（如本轮用时 CSV）写到用户选中的路径。
+#[tauri::command]
+pub fn write_text_file(path: String, content: String) -> Result<(), String> {
+    std::fs::write(&path, content.as_bytes()).map_err(|e| format!("写入 {path} 失败：{e}"))
 }
 
 /// 导出到 `<dir>/导出/tiku-<时间戳>.<csv|json>`。范围、筛选、列都由 `options` 决定。
@@ -892,6 +1304,25 @@ pub fn csv_plan(
     crate::csv_import::plan(&conn, std::path::Path::new(&path), &mapping, keep_duplicates)
 }
 
+/// 把导入结果写成 txt 到 `<dir>/导入报告-<时间戳>.txt`。
+/// 报告由后端格式化：前端只传结果，免得两边各写一份文案。
+#[tauri::command]
+pub fn export_import_report(
+    db: State<Db>,
+    dir: String,
+    source: String,
+    report: crate::importer::Report,
+) -> Result<String, String> {
+    let conn = lock(&db)?;
+    let stamp = crate::backup::stamp(&conn);
+    let out_dir = Path::new(&dir).join("导出");
+    fs::create_dir_all(&out_dir).map_err(|e| format!("建目录失败：{e}"))?;
+    let path = out_dir.join(format!("导入报告-{stamp}.txt"));
+    fs::write(&path, crate::importer::report_text(&report, &source, &stamp))
+        .map_err(|e| format!("写报告失败：{e}"))?;
+    Ok(crate::paths::show(&path))
+}
+
 /// 按映射导入。整批一个事务。
 #[tauri::command]
 pub fn import_csv(
@@ -905,6 +1336,47 @@ pub fn import_csv(
         return Err("数据库正在只读保护中，不能导入。请先在备份面板恢复一份完好的库".to_string());
     }
     crate::csv_import::import(&conn, std::path::Path::new(&path), &mapping, keep_duplicates)
+}
+
+/// MinerU Markdown 预检：切题、归类、合并预演，不写库。
+#[tauri::command]
+pub fn pdf_import_inspect(
+    db: State<Db>,
+    path: String,
+    deck: String,
+    tag: Option<String>,
+    keep_duplicates: bool,
+) -> Result<crate::pdf_import::PdfPlan, String> {
+    let conn = lock(&db)?;
+    crate::pdf_import::plan(
+        &conn,
+        Path::new(&path),
+        &deck,
+        tag.as_deref(),
+        keep_duplicates,
+    )
+}
+
+/// MinerU Markdown 导入：复用合并内核，整批一个事务。
+#[tauri::command]
+pub fn pdf_import_apply(
+    db: State<Db>,
+    path: String,
+    deck: String,
+    tag: Option<String>,
+    keep_duplicates: bool,
+) -> Result<crate::importer::Outcome, String> {
+    let conn = lock(&db)?;
+    if db.1.lock().map(|s| s.read_only).unwrap_or(false) {
+        return Err("数据库正在只读保护中，不能导入。请先在备份面板恢复一份完好的库".to_string());
+    }
+    crate::pdf_import::import(
+        &conn,
+        Path::new(&path),
+        &deck,
+        tag.as_deref(),
+        keep_duplicates,
+    )
 }
 
 // ---------------- 云同步（WebDAV） ----------------

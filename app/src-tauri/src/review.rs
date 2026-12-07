@@ -4,10 +4,16 @@
 //! （cloze 一张卡可以有多个 gid）。所以 state / first_seen_at / 限额计数全部挂在 review 上。
 
 use crate::db::now_ms;
-use crate::srs::{apply, interval_days, interval_label, Rating, Sched};
+use crate::srs::{apply, due_at, due_label, Rating, Sched};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+/// leech 阈值：一个复习单元累计遗忘达到这个次数就自动暂停。
+///
+/// 只在「跨过阈值那一次」暂停（before < 阈值 ≤ after），避免用户手动取消暂停后
+/// 每次评分又被按回去。`lapses` 由三档评分的「重来」累加，重置进度会归零。
+pub const LEECH_LAPSES_THRESHOLD: i64 = 8;
 
 // ---------------- 限额 ----------------
 
@@ -180,6 +186,8 @@ pub struct Quota {
     pub review_available: i64,
     /// 卡组子树内 wrong_count > 0 的复习单元数（错题集的量，不受限额约束）
     pub wrong_available: i64,
+    /// 近 7 天出过错、且还没消化干净的复习单元数（冲刺模式的量）
+    pub sprint_available: i64,
     /// 连续打卡天数（含今天；今天还没学时按昨天算，隔天就断）
     pub study_streak: i64,
     /// 累计学习天数：有评分记录的不同本地日期数，只增不减（与连击无关）
@@ -226,7 +234,12 @@ pub enum QueueMode {
     Review,
     /// 新卡与复习交替（「今日学习」合并入口）
     Mixed,
+    /// 考前冲刺：近 7 天出过错、且 wrong_count 还没清零的单元，无视到期日与限额
+    Sprint,
 }
+
+/// 冲刺模式看最近几天出过的错。改这里就同时改了队列与计数，不会两处漂移。
+pub const SPRINT_DAYS: i64 = 7;
 
 /// 卡组子树过滤条件：`?1` 为 `path%` 前缀，NULL 表示全库。
 pub(crate) fn subtree_prefix(
@@ -304,10 +317,13 @@ fn count_new_available(conn: &Connection, prefix: Option<&String>) -> rusqlite::
     )
 }
 
+/// 当前真正到期的复习单元数。阈值必须是「此刻」而不是当天零点：
+/// 日内步骤 1 分钟后才到期，用零点会把未来 23 小时的也提前算进来，
+/// 侧栏数字和队列对不上。
 fn count_review_available(
     conn: &Connection,
     prefix: Option<&String>,
-    today: i64,
+    now: i64,
 ) -> rusqlite::Result<i64> {
     conn.query_row(
         &format!(
@@ -317,7 +333,7 @@ fn count_review_available(
                AND r.suspended = 0
                AND r.state != 'new' AND r.due_date <= ?2"
         ),
-        params![prefix, today],
+        params![prefix, now],
         |r| r.get(0),
     )
 }
@@ -333,6 +349,31 @@ pub fn count_wrong(conn: &Connection, prefix: Option<&str>) -> rusqlite::Result<
                AND r.wrong_count > 0"
         ),
         params![prefix],
+        |r| r.get(0),
+    )
+}
+
+/// 冲刺模式的量：既要「还没消化干净」（wrong_count > 0），又要「最近错过」
+/// （近 `SPRINT_DAYS` 天有 score=again 的日志）。只满足一条都不算——
+/// 昨天刚答对清零的题再翻出来是浪费时间，半年前错过的老题也不该挤进考前冲刺。
+pub fn count_sprint(conn: &Connection, prefix: Option<&str>) -> rusqlite::Result<i64> {
+    let since = local_midnight_ms(conn, -(SPRINT_DAYS - 1))?;
+    conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM review r JOIN card c ON c.id = r.card_id
+             WHERE r.deleted = 0 AND c.deleted = 0
+               AND c.deck_id {SUBTREE}
+               AND r.suspended = 0 AND r.wrong_count > 0
+               AND EXISTS (
+                 SELECT 1 FROM review_log l
+                 WHERE l.card_id = r.card_id
+                   AND l.template_ord = r.template_ord
+                   AND l.cloze_gid = r.cloze_gid
+                   AND l.deleted = 0 AND l.rating = 'again'
+                   AND l.reviewed_at >= ?2
+               )"
+        ),
+        params![prefix, since],
         |r| r.get(0),
     )
 }
@@ -450,6 +491,102 @@ fn map_efficiency(r: &rusqlite::Row<'_>) -> rusqlite::Result<EfficiencyPoint> {
     })
 }
 
+/// 公考模块统计的一行。模块 = 一级卡组（零迁移），子卡组自动汇总进来。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleStat {
+    pub deck_id: String,
+    pub name: String,
+    /// 子树内未删除的卡片数
+    pub cards: i64,
+    /// 子树内未删除的复习单元数（cloze 一组算一个）
+    pub units: i64,
+    /// 时间范围内评分次数
+    pub reviews: i64,
+    /// 0..100，非「重来」占比；没有记录时是 0
+    pub retention: f64,
+    /// 当前 wrong_count > 0 的单元数
+    pub wrong: i64,
+    /// 当前已到期的单元数
+    pub due: i64,
+}
+
+/// 按一级卡组聚合公考模块的学习情况。`days = 0` 表示全部时间。
+///
+/// 一级卡组天然就是「图推 / 定义判断 / 类比」这些模块，不需要新建模块表；
+/// 子卡组按 path 前缀滚进父模块，和侧栏、限额用的是同一套子树语义。
+pub fn module_stats(conn: &Connection, days: i64) -> rusqlite::Result<Vec<ModuleStat>> {
+    let since = if days > 0 {
+        local_midnight_ms(conn, -(days - 1))?
+    } else {
+        0
+    };
+    let now = now_ms();
+    let roots: Vec<(String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, path FROM deck
+             WHERE deleted = 0 AND depth = 0 ORDER BY sort_key",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let cards_sql = "SELECT COUNT(*) FROM card c
+         JOIN deck d ON d.id = c.deck_id
+         WHERE c.deleted = 0 AND d.deleted = 0 AND d.path LIKE ?1";
+    let units_sql = "SELECT COUNT(*) FROM review r
+         JOIN card c ON c.id = r.card_id
+         JOIN deck d ON d.id = c.deck_id
+         WHERE r.deleted = 0 AND c.deleted = 0 AND d.deleted = 0 AND d.path LIKE ?1";
+    let reviews_sql = "SELECT COUNT(*),
+                SUM(CASE WHEN l.rating != 'again' THEN 1 ELSE 0 END)
+         FROM review_log l
+         JOIN card c ON c.id = l.card_id
+         JOIN deck d ON d.id = c.deck_id
+         WHERE l.deleted = 0 AND c.deleted = 0 AND d.deleted = 0
+           AND d.path LIKE ?1 AND l.reviewed_at >= ?2";
+    let wrong_sql = "SELECT COUNT(*) FROM review r
+         JOIN card c ON c.id = r.card_id
+         JOIN deck d ON d.id = c.deck_id
+         WHERE r.deleted = 0 AND c.deleted = 0 AND d.deleted = 0
+           AND d.path LIKE ?1 AND r.suspended = 0 AND r.wrong_count > 0";
+    let due_sql = "SELECT COUNT(*) FROM review r
+         JOIN card c ON c.id = r.card_id
+         JOIN deck d ON d.id = c.deck_id
+         WHERE r.deleted = 0 AND c.deleted = 0 AND d.deleted = 0
+           AND d.path LIKE ?1 AND r.suspended = 0
+           AND r.state != 'new' AND r.due_date <= ?2";
+
+    let mut out = Vec::with_capacity(roots.len());
+    for (deck_id, name, path) in roots {
+        let prefix = format!("{path}%");
+        let cards = conn.query_row(cards_sql, params![prefix], |r| r.get(0))?;
+        let units = conn.query_row(units_sql, params![prefix], |r| r.get(0))?;
+        let (reviews, ok): (i64, Option<i64>) =
+            conn.query_row(reviews_sql, params![prefix, since], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let ok = ok.unwrap_or(0);
+        let wrong = conn.query_row(wrong_sql, params![prefix], |r| r.get(0))?;
+        let due = conn.query_row(due_sql, params![prefix, now], |r| r.get(0))?;
+        out.push(ModuleStat {
+            deck_id,
+            name,
+            cards,
+            units,
+            reviews,
+            retention: if reviews > 0 {
+                (ok as f64 / reviews as f64) * 100.0
+            } else {
+                0.0
+            },
+            wrong,
+            due,
+        });
+    }
+    Ok(out)
+}
+
 /// 题干预览：老库的 `fields` 值是纯字符串，新库是 doc JSON，两种都要能吃。
 /// 字段顺序不能靠对象的迭代序（serde_json Map 按字母排），按常见「正面」字段名挑。
 pub(crate) fn question_preview(fields: &serde_json::Value) -> String {
@@ -556,7 +693,8 @@ pub fn quota(conn: &Connection, deck_id: Option<&str>) -> rusqlite::Result<Quota
     let review_limit = resolve_limit(conn, deck_id, LimitKind::Review)?;
     let new_done = count_new_done(conn, prefix.as_ref())?;
     let review_done = count_review_done(conn, prefix.as_ref())?;
-    let today = local_midnight_ms(conn, 0)?;
+    // 到期判定看此刻，不看当天零点：due_date 已是精确时刻
+    let now = now_ms();
 
     Ok(Quota {
         new_limit,
@@ -566,8 +704,9 @@ pub fn quota(conn: &Connection, deck_id: Option<&str>) -> rusqlite::Result<Quota
         new_left: (new_limit - new_done).max(0),
         review_left: (review_limit - review_done).max(0),
         new_available: count_new_available(conn, prefix.as_ref())?,
-        review_available: count_review_available(conn, prefix.as_ref(), today)?,
+        review_available: count_review_available(conn, prefix.as_ref(), now)?,
         wrong_available: count_wrong(conn, prefix.as_deref())?,
+        sprint_available: count_sprint(conn, prefix.as_deref())?,
         study_streak: study_streak(conn)?,
         total_study_days: total_study_days(conn)?,
     })
@@ -595,6 +734,12 @@ fn trace_sides(warnings: &[String]) {
             }
         }
     });
+}
+
+/// 三档评分各自的下次间隔文案。学习步骤要显示分钟，不能拿 interval 的天数糊弄。
+fn sched_preview(sched: &Sched, rating: Rating) -> String {
+    let next = apply(sched, rating);
+    due_label(&next.state, next.repetitions, next.interval)
 }
 
 // 列顺序即 `map_queue_row` 的取值下标，末尾追加、不要插在中间。
@@ -655,9 +800,9 @@ pub(crate) fn map_queue_row(r: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
         ease_factor: ease,
         repetitions,
         due_date: r.get(11)?,
-        preview_again: interval_label(apply(&sched, Rating::Again).interval),
-        preview_hard: interval_label(apply(&sched, Rating::Hard).interval),
-        preview_good: interval_label(apply(&sched, Rating::Good).interval),
+        preview_again: sched_preview(&sched, Rating::Again),
+        preview_hard: sched_preview(&sched, Rating::Hard),
+        preview_good: sched_preview(&sched, Rating::Good),
         state,
     })
 }
@@ -686,10 +831,34 @@ fn fetch_new(
     rows.collect()
 }
 
+/// 日内步骤到期的单元不占每日复习限额。
+/// 否则新卡首学后 1 分钟该重学，界面却因为 review_left 用完而取不出来，
+/// 「1 分钟后再来」就成了空话。
+fn fetch_learning_due(
+    conn: &Connection,
+    prefix: Option<&String>,
+    now: i64,
+) -> rusqlite::Result<Vec<QueueItem>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {QUEUE_COLUMNS}
+         FROM review r
+         JOIN card c ON c.id = r.card_id
+         JOIN notetype n ON n.id = c.notetype_id
+         WHERE r.deleted = 0 AND c.deleted = 0
+           AND c.deck_id {SUBTREE}
+           AND r.suspended = 0
+           AND r.state IN ('learning', 'relearning') AND r.due_date <= ?2
+         ORDER BY r.due_date, c.sort_key, r.cloze_gid"
+    ))?;
+    let rows = stmt.query_map(params![prefix, now], map_queue_row)?;
+    rows.collect()
+}
+
+/// 长期复习到期单元，按当日剩余复习限额截断。
 fn fetch_due(
     conn: &Connection,
     prefix: Option<&String>,
-    today: i64,
+    now: i64,
     limit: i64,
 ) -> rusqlite::Result<Vec<QueueItem>> {
     if limit <= 0 {
@@ -703,12 +872,55 @@ fn fetch_due(
          WHERE r.deleted = 0 AND c.deleted = 0
            AND c.deck_id {SUBTREE}
            AND r.suspended = 0
+           AND r.state NOT IN ('learning', 'relearning')
            AND r.state != 'new' AND r.due_date <= ?2
          ORDER BY r.due_date, c.sort_key, r.cloze_gid
          LIMIT ?3"
     ))?;
-    let rows = stmt.query_map(params![prefix, today, limit], map_queue_row)?;
+    let rows = stmt.query_map(params![prefix, now, limit], map_queue_row)?;
     rows.collect()
+}
+
+/// 冲刺队列：近 7 天出错且还没消化的单元，按错误次数从多到少。
+/// 无视到期日与每日限额——考前冲刺要的是「现在就把薄弱点过一遍」。
+fn fetch_sprint(
+    conn: &Connection,
+    prefix: Option<&String>,
+) -> rusqlite::Result<Vec<QueueItem>> {
+    let since = local_midnight_ms(conn, -(SPRINT_DAYS - 1))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {QUEUE_COLUMNS}
+         FROM review r
+         JOIN card c ON c.id = r.card_id
+         JOIN notetype n ON n.id = c.notetype_id
+         WHERE r.deleted = 0 AND c.deleted = 0
+           AND c.deck_id {SUBTREE}
+           AND r.suspended = 0 AND r.wrong_count > 0
+           AND EXISTS (
+             SELECT 1 FROM review_log l
+             WHERE l.card_id = r.card_id
+               AND l.template_ord = r.template_ord
+               AND l.cloze_gid = r.cloze_gid
+               AND l.deleted = 0 AND l.rating = 'again'
+               AND l.reviewed_at >= ?2
+           )
+         ORDER BY r.wrong_count DESC, r.due_date, c.sort_key, r.cloze_gid"
+    ))?;
+    let rows = stmt.query_map(params![prefix, since], map_queue_row)?;
+    rows.collect()
+}
+
+/// 合并两类到期单元：学习步骤全部带上，长期复习受限额约束，按到期时刻排序。
+fn due_items(
+    conn: &Connection,
+    prefix: Option<&String>,
+    quota: &Quota,
+    now: i64,
+) -> rusqlite::Result<Vec<QueueItem>> {
+    let mut items = fetch_learning_due(conn, prefix, now)?;
+    items.append(&mut fetch_due(conn, prefix, now, quota.review_left)?);
+    items.sort_by_key(|x| x.due_date);
+    Ok(items)
 }
 
 /// 构建复习队列。限额在入口处一次性算好，队列内的张数即为本次会话上限。
@@ -719,14 +931,15 @@ pub fn build_queue(
 ) -> rusqlite::Result<Vec<QueueItem>> {
     let prefix = subtree_prefix(conn, deck_id)?;
     let q = quota(conn, deck_id)?;
-    let today = local_midnight_ms(conn, 0)?;
+    let now = now_ms();
 
     match mode {
         QueueMode::New => fetch_new(conn, prefix.as_ref(), q.new_left),
-        QueueMode::Review => fetch_due(conn, prefix.as_ref(), today, q.review_left),
+        QueueMode::Review => due_items(conn, prefix.as_ref(), &q, now),
+        QueueMode::Sprint => fetch_sprint(conn, prefix.as_ref()),
         QueueMode::Mixed => {
             let new = fetch_new(conn, prefix.as_ref(), q.new_left)?;
-            let rev = fetch_due(conn, prefix.as_ref(), today, q.review_left)?;
+            let rev = due_items(conn, prefix.as_ref(), &q, now)?;
             // 交替出题：复习 → 新卡 → 复习 → 新卡……一边耗尽后剩下的接在后面
             let mut out = Vec::with_capacity(new.len() + rev.len());
             let mut n = new.into_iter();
@@ -848,6 +1061,48 @@ pub fn build_quiz_queue(
     Ok(out)
 }
 
+/// 举一反三：按标签从全库随机抽 N 张卡（不含当前这张），展开成复习单元。
+/// 标签用 `json_each` 精确匹配；暂停的卡和单元不参与，评分口径与随机测验一致。
+pub fn build_tag_quiz_queue(
+    conn: &Connection,
+    tag: &str,
+    exclude_card_id: Option<&str>,
+    count: i64,
+) -> rusqlite::Result<Vec<QueueItem>> {
+    let count = count.clamp(1, 200);
+    let card_ids: Vec<String> = {
+        let exclude = exclude_card_id.unwrap_or("");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT c.id FROM card c
+             WHERE c.deleted = 0
+               AND EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value = ?1)
+               AND (?2 = '' OR c.id <> ?2)
+               AND EXISTS (SELECT 1 FROM review r
+                            WHERE r.card_id = c.id AND r.deleted = 0 AND r.suspended = 0)
+             ORDER BY RANDOM() LIMIT {count}"
+        ))?;
+        let rows = stmt.query_map(params![tag, exclude], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut out = Vec::new();
+    for id in &card_ids {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {QUEUE_COLUMNS}
+             FROM review r
+             JOIN card c ON c.id = r.card_id
+             JOIN notetype n ON n.id = c.notetype_id
+             WHERE r.deleted = 0 AND c.deleted = 0 AND c.id = ?1
+               AND r.suspended = 0
+             ORDER BY r.cloze_gid"
+        ))?;
+        let rows = stmt.query_map(params![id], map_queue_row)?;
+        for item in rows {
+            out.push(item?);
+        }
+    }
+    Ok(out)
+}
+
 // ---------------- 评分 ----------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -867,6 +1122,9 @@ pub struct GradeOutcome {
     pub repetitions: i64,
     pub lapses: i64,
     pub wrong_count: i64,
+    /// 这次评分是否跨过 leech 阈值并自动暂停了该单元。
+    /// 撤销评分不会自动取消这次暂停，界面要明确告诉用户。
+    pub leech: bool,
     /// 学了这一张之后，同一张卡再评三档会推到哪
     pub next: GradePreview,
 }
@@ -892,9 +1150,9 @@ pub fn preview(
 ) -> rusqlite::Result<GradePreview> {
     let sched = read_sched(conn, card_id, template_ord, gid)?;
     Ok(GradePreview {
-        again: interval_label(apply(&sched, Rating::Again).interval),
-        hard: interval_label(apply(&sched, Rating::Hard).interval),
-        good: interval_label(apply(&sched, Rating::Good).interval),
+        again: sched_preview(&sched, Rating::Again),
+        hard: sched_preview(&sched, Rating::Hard),
+        good: sched_preview(&sched, Rating::Good),
     })
 }
 
@@ -977,10 +1235,13 @@ pub fn grade(
     let snapshot = read_unit(conn, card_id, template_ord, gid)?;
     let before = &snapshot.sched;
     let after = apply(before, rating);
-    let days = interval_days(after.interval);
     let now = now_ms();
-    let due = local_midnight_ms(conn, days)?;
+    // 学习步骤按分钟；长期间隔从评分时刻起算整天，不再压到当天零点
+    let due = due_at(&after.state, after.repetitions, after.interval, now);
     let wrong_delta = if rating == Rating::Again { 1 } else { 0 };
+    // 只在跨过阈值那一次自动暂停：手动取消暂停后不该每次评分又被按回去。
+    let leech = before.lapses < LEECH_LAPSES_THRESHOLD
+        && after.lapses >= LEECH_LAPSES_THRESHOLD;
 
     let tx = conn.unchecked_transaction()?;
 
@@ -991,6 +1252,7 @@ pub fn grade(
              wrong_count = wrong_count + ?10,
              last_wrong_at = CASE WHEN ?10 > 0 THEN ?11 ELSE last_wrong_at END,
              first_seen_at = COALESCE(first_seen_at, ?11),
+             suspended = CASE WHEN ?12 = 1 THEN 1 ELSE suspended END,
              updated_at = ?11
          WHERE card_id = ?1 AND template_ord = ?2 AND cloze_gid = ?3 AND deleted = 0",
         params![
@@ -1004,7 +1266,8 @@ pub fn grade(
             after.state,
             due,
             wrong_delta,
-            now
+            now,
+            i64::from(leech)
         ],
     )?;
     if n == 0 {
@@ -1051,17 +1314,18 @@ pub fn grade(
 
     Ok(GradeOutcome {
         interval: after.interval,
-        interval_label: interval_label(after.interval),
+        interval_label: due_label(&after.state, after.repetitions, after.interval),
         due_date: due,
         state: after.state.clone(),
         ease_factor: after.ease_factor,
         repetitions: after.repetitions,
         lapses: after.lapses,
         wrong_count,
+        leech,
         next: GradePreview {
-            again: interval_label(apply(&after, Rating::Again).interval),
-            hard: interval_label(apply(&after, Rating::Hard).interval),
-            good: interval_label(apply(&after, Rating::Good).interval),
+            again: sched_preview(&after, Rating::Again),
+            hard: sched_preview(&after, Rating::Hard),
+            good: sched_preview(&after, Rating::Good),
         },
     })
 }
@@ -1172,7 +1436,8 @@ mod tests {
     fn temp_db() -> (Db, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("tiku-review-{}", uuid::Uuid::new_v4()));
         let path = dir.join("tiku.db");
-        let db = Db::open(&path).expect("open db");
+        let mut db = Db::open(&path).expect("open db");
+        db.2 = Some(dir.clone());
         (db, dir)
     }
 
@@ -1328,23 +1593,107 @@ mod tests {
     }
 
     #[test]
-    fn grade_moves_due_and_blocks_reentry_today() {
+    fn sprint_only_takes_recent_unfixed_mistakes() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "图推", None).unwrap();
+        let recent = seed_card(&conn, &deck.id, "近 7 天错过的题", "答案");
+        let old = seed_card(&conn, &deck.id, "很久以前错过的题", "答案");
+
+        // 两张都答错一次 → wrong_count 都是 1，但只有 recent 是「最近」错的
+        grade(&conn, &recent, 0, -1, Rating::Again, 500).unwrap();
+        grade(&conn, &old, 0, -1, Rating::Again, 500).unwrap();
+        let ten_days_ago = now_ms() - 10 * 24 * 60 * 60 * 1000;
+        conn.execute(
+            "UPDATE review_log SET reviewed_at = ?1 WHERE card_id = ?2",
+            params![ten_days_ago, old],
+        )
+        .unwrap();
+
+        let queue = build_queue(&conn, Some(&deck.id), QueueMode::Sprint).unwrap();
+        assert_eq!(queue.len(), 1, "只收近 7 天出错的单元");
+        assert_eq!(queue[0].card_id, recent);
+        assert_eq!(quota(&conn, Some(&deck.id)).unwrap().sprint_available, 1);
+
+        // 把 recent 的 wrong_count 清零（模拟巩固答对）后，即使日志还在也不该再进冲刺
+        conn.execute(
+            "UPDATE review SET wrong_count = 0 WHERE card_id = ?1",
+            params![recent],
+        )
+        .unwrap();
+        assert!(build_queue(&conn, Some(&deck.id), QueueMode::Sprint)
+            .unwrap()
+            .is_empty());
+        assert_eq!(quota(&conn, Some(&deck.id)).unwrap().sprint_available, 0);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn module_stats_aggregates_root_deck_subtrees() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let fig = db::create_deck(&conn, "图推", None).unwrap();
+        let solid = db::create_deck(&conn, "立体", Some(&fig.id)).unwrap();
+        let define = db::create_deck(&conn, "定义判断", None).unwrap();
+
+        let a = seed_card(&conn, &fig.id, "平面题", "答案");
+        seed_card(&conn, &solid.id, "立体题", "答案");
+        seed_card(&conn, &define.id, "定义题", "答案");
+        grade(&conn, &a, 0, -1, Rating::Good, 800).unwrap();
+
+        let rows = module_stats(&conn, 7).unwrap();
+        let fig_row = rows.iter().find(|m| m.name == "图推").unwrap();
+        assert_eq!(fig_row.cards, 2, "子卡组的卡要滚进父模块");
+        assert_eq!(fig_row.units, 2);
+        assert_eq!(fig_row.reviews, 1);
+        assert_eq!(fig_row.retention, 100.0);
+
+        let define_row = rows.iter().find(|m| m.name == "定义判断").unwrap();
+        assert_eq!(define_row.cards, 1);
+        assert_eq!(define_row.reviews, 0);
+        assert_eq!(define_row.retention, 0.0, "没有记录时不硬算成 100%");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn grade_schedules_minute_steps_for_learning() {
         let (db, dir) = temp_db();
         let conn = db.0.lock().unwrap();
         let deck = db::create_deck(&conn, "判断", None).unwrap();
         let cid = seed_card(&conn, &deck.id, "定义判断？", "看主体");
-        let today = local_midnight_ms(&conn, 0).unwrap();
+        let before = now_ms();
 
-        // 新卡评「重来」→ 1 天后到期，今天不会再出现在复习入口
+        // 新卡评「重来」→ 1 分钟后重学，不再是明天零点
         let out = grade(&conn, &cid, 0, -1, Rating::Again, 500).unwrap();
         assert_eq!(out.interval, 1.0);
         assert_eq!(out.state, "relearning");
         assert_eq!(out.wrong_count, 1, "重来应累计 wrong_count");
-        assert_eq!(out.due_date, local_midnight_ms(&conn, 1).unwrap());
-        assert!(out.due_date > today);
+        assert!(out.due_date >= before + 60_000 && out.due_date <= now_ms() + 60_000);
+        assert_eq!(out.interval_label, "1 分钟");
 
-        let due_today = build_queue(&conn, Some(&deck.id), QueueMode::Review).unwrap();
-        assert!(due_today.is_empty(), "1 天后到期，今日复习入口应为空");
+        let due_now = build_queue(&conn, Some(&deck.id), QueueMode::Review).unwrap();
+        assert!(due_now.is_empty(), "还没到点，不该出队");
+
+        // 复习限额用完也不挡日内步骤：这是「1 分钟后再来」能兑现的前提
+        set_limit(&conn, "daily_review_limit", "0");
+        conn.execute(
+            "UPDATE review SET due_date = ?1 WHERE card_id = ?2",
+            params![now_ms() - 1, cid],
+        )
+        .unwrap();
+        let due_now = build_queue(&conn, Some(&deck.id), QueueMode::Review).unwrap();
+        assert_eq!(due_now.len(), 1, "到点后要能重学，且不受复习限额限制");
+        assert_eq!(due_now[0].preview_again, "1 分钟");
+
+        // 第二档是 10 分钟
+        let second = grade(&conn, &cid, 0, -1, Rating::Hard, 500).unwrap();
+        assert_eq!(second.state, "relearning");
+        assert_eq!(second.interval_label, "10 分钟");
+        assert!(second.due_date > out.due_date);
 
         // 日志写了一条，字段对得上
         let (rating, ib, ia): (String, f64, f64) = conn
@@ -1452,10 +1801,16 @@ mod tests {
         let deck = db::create_deck(&conn, "数量", None).unwrap();
         let cid = seed_card(&conn, &deck.id, "行程问题？", "路程=速度×时间");
 
+        let before = now_ms();
         let out = grade(&conn, &cid, 0, -1, Rating::Good, 3000).unwrap();
         assert_eq!(out.interval, 4.0);
         assert_eq!(out.state, "review");
-        assert_eq!(out.due_date, local_midnight_ms(&conn, 4).unwrap());
+        assert_eq!(out.interval_label, "4 天");
+        assert!(
+            out.due_date >= before + 4 * 86_400_000
+                && out.due_date <= now_ms() + 4 * 86_400_000,
+            "长期到期应是评分时刻起算的整天，不是日期零点"
+        );
 
         // 改 due 到昨天，让它进入复习入口
         conn.execute(
@@ -1558,6 +1913,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// 手动改到期只挪 due_date：调度算法列与复习日志都不能被动到，
+    /// 否则「撤销上一次评分」会把手动改的到期当成评分前快照冲掉。
+    #[test]
+    fn manual_due_does_not_touch_schedule_or_log() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "改到期", None).unwrap();
+        let cid = seed_card(&conn, &deck.id, "题", "答");
+        grade(&conn, &cid, 0, -1, Rating::Good, 100).unwrap();
+
+        let before: (f64, f64, i64, String, i64) = conn
+            .query_row(
+                "SELECT interval, ease_factor, repetitions, state, wrong_count
+                 FROM review WHERE card_id = ?1",
+                params![cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        let logs_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM review_log", [], |r| r.get(0))
+            .unwrap();
+        let due = now_ms() + 3 * 24 * 3600 * 1000;
+
+        assert_eq!(db::set_cards_due(&conn, &[cid.clone()], due).unwrap(), 1);
+        let after: (f64, f64, i64, String, i64, i64) = conn
+            .query_row(
+                "SELECT interval, ease_factor, repetitions, state, wrong_count, due_date
+                 FROM review WHERE card_id = ?1",
+                params![cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!((after.0, after.1, after.2, after.3.clone(), after.4), before);
+        assert_eq!(after.5, due);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM review_log", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            logs_before,
+            "手动改到期不能写复习日志"
+        );
+        // 重复设同一个到期算 0 改动
+        assert_eq!(db::set_cards_due(&conn, &[cid.clone()], due).unwrap(), 0);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 重置调度回新卡，但学习历史（review_log）留着。
+    #[test]
+    fn reset_progress_keeps_review_log() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "重置", None).unwrap();
+        let cid = seed_card(&conn, &deck.id, "题", "答");
+        grade(&conn, &cid, 0, -1, Rating::Good, 100).unwrap();
+        grade(&conn, &cid, 0, -1, Rating::Again, 100).unwrap();
+        db::set_cards_suspended(&conn, &[cid.clone()], true).unwrap();
+
+        assert_eq!(db::reset_cards_progress(&conn, &[cid.clone()]).unwrap(), 1);
+        let row: (f64, f64, i64, i64, String, i64, i64) = conn
+            .query_row(
+                "SELECT interval, ease_factor, repetitions, lapses, state, wrong_count, suspended
+                 FROM review WHERE card_id = ?1",
+                params![cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, 0.0);
+        assert_eq!(row.2, 0);
+        assert_eq!(row.3, 0);
+        assert_eq!(row.4, "new");
+        assert_eq!(row.5, 0, "重置后不该还留在错题巩固队列");
+        assert_eq!(row.6, 0, "重置要清掉 leech / 手动暂停");
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM review_log", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2,
+            "学习历史不能跟着删"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// leech 只在跨过阈值的那一次自动暂停；手动取消后继续答错不会被反复按回去。
+    #[test]
+    fn leech_auto_suspends_only_when_crossing_threshold() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "leech", None).unwrap();
+        let cid = seed_card(&conn, &deck.id, "题", "答");
+
+        let mut suspended = 0;
+        let mut leech = false;
+        for i in 1..=LEECH_LAPSES_THRESHOLD {
+            let out = grade(&conn, &cid, 0, -1, Rating::Again, 100).unwrap();
+            leech = out.leech;
+            assert_eq!(out.lapses, i);
+            suspended = conn
+                .query_row(
+                    "SELECT suspended FROM review WHERE card_id = ?1",
+                    params![cid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                suspended,
+                i64::from(i >= LEECH_LAPSES_THRESHOLD),
+                "第 {i} 次遗忘的暂停状态不对"
+            );
+        }
+        assert!(leech);
+        assert_eq!(suspended, 1, "跨过阈值那一次应自动暂停");
+
+        db::set_cards_suspended(&conn, &[cid.clone()], false).unwrap();
+        let out = grade(&conn, &cid, 0, -1, Rating::Again, 100).unwrap();
+        assert!(!out.leech, "已经在阈值之上，不再算跨阈值");
+        let suspended: i64 = conn
+            .query_row(
+                "SELECT suspended FROM review WHERE card_id = ?1",
+                params![cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(suspended, 0, "手动取消后不该被重新暂停");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn mixed_queue_alternates_new_and_review() {
         let (db, dir) = temp_db();
@@ -1591,9 +2076,10 @@ mod tests {
         let cid = seed_card(&conn, &deck.id, "预览题", "答");
 
         let pv = preview(&conn, &cid, 0, -1).unwrap();
+        assert_eq!(pv.again, "1 分钟", "新卡答错会进入日内步骤");
         let out = grade(&conn, &cid, 0, -1, Rating::Good, 100).unwrap();
         assert_eq!(pv.good, out.interval_label, "预显示的间隔必须与实际一致");
-        assert_eq!(pv.again, "1 天");
+        assert_eq!(pv.good, "4 天");
 
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);

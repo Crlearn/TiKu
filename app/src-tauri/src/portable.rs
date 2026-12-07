@@ -67,6 +67,9 @@ pub struct Manifest {
     pub created_at_text: String,
     pub counts: Counts,
     pub media_bytes: u64,
+    /// 同步握手令牌（P1-11）。旧包没有这个字段，按「不支持同步」处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_token: Option<crate::sync::VersionToken>,
 }
 
 #[derive(Debug, Serialize)]
@@ -273,6 +276,7 @@ pub fn export_pack(conn: &Connection, dir: &Path, media_dir: &Path) -> Result<Pa
         created_at_text: stamp.clone(),
         counts: counts.clone(),
         media_bytes,
+        sync_token: crate::sync::local_token(conn).ok(),
     };
 
     // 校验清单：覆盖 tiku.db 与 media/ 下每个文件
@@ -653,10 +657,8 @@ fn missing_media(db: &Path, media: &Path) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
-    fn temp_base(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tiku-pack-{tag}-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_base(tag: &str) -> crate::testutil::TempDir {
+        crate::testutil::TempDir::new(&format!("tiku-pack-{tag}"))
     }
 
     /// 造一个带图片引用的库，返回 (数据目录, 图片 id)。

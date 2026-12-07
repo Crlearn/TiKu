@@ -11,7 +11,20 @@ pub const SCHEMA: &str = include_str!("../../../docs/schema-v1.sql");
 
 /// 连接 + 护栏状态。状态单独一把锁：命令里常年持有连接锁，
 /// 读状态的命令不该被它挡住。
+///
+/// 测试构建多一个 `cleanup`：[`temp_db`] 系 helper 把临时目录写进来，
+/// `Drop` 时先把连接挪到内存库、让出文件句柄，再删目录。
+/// Windows 上 SQLite 文件被占着时删不掉——这也是以前测试跑一次就往
+/// `%TEMP%` 堆几百个 `tiku-*` 目录的原因。
+#[cfg(not(test))]
 pub struct Db(pub Mutex<Connection>, pub Mutex<GuardState>);
+
+#[cfg(test)]
+pub struct Db(
+    pub Mutex<Connection>,
+    pub Mutex<GuardState>,
+    pub Option<std::path::PathBuf>,
+);
 
 impl Db {
     /// 打开库并跑完启动护栏，顺序不能换：
@@ -52,7 +65,7 @@ impl Db {
             // 已经进保护了，把深层问题（索引/外键）也跑一遍，明细留给保护页
             state.full_check = Some(guard::full_check(&conn));
             state.version = guard::user_version(&conn).unwrap_or(0);
-            return Ok(Db(Mutex::new(conn), Mutex::new(state)));
+            return Ok(Self::pack(conn, state));
         }
 
         guard::configure(&conn).map_err(|e| format!("初始化数据库连接失败：{e}"))?;
@@ -92,7 +105,29 @@ impl Db {
             }
         }
         state.version = guard::user_version(&conn).unwrap_or(version);
-        Ok(Db(Mutex::new(conn), Mutex::new(state)))
+        Ok(Self::pack(conn, state))
+    }
+
+    #[cfg(not(test))]
+    fn pack(conn: Connection, state: GuardState) -> Self {
+        Db(Mutex::new(conn), Mutex::new(state))
+    }
+
+    #[cfg(test)]
+    fn pack(conn: Connection, state: GuardState) -> Self {
+        Db(Mutex::new(conn), Mutex::new(state), None)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Db {
+    fn drop(&mut self) {
+        let Some(dir) = self.2.take() else { return };
+        // 先让出磁盘文件句柄，再删目录；顺序反了在 Windows 上就是“删不掉”
+        if let Ok(conn) = self.0.get_mut() {
+            let _ = detach(conn);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -212,6 +247,240 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         add_review_suspended(conn)?;
         conn.pragma_update(None, "user_version", 10)?;
     }
+    if version < 11 {
+        // P1-9：标签从「只存在于 card.tags」升级为有独立目录表，
+        // 这样空标签、颜色、排序才有地方存。存量标签按原界面顺序（次数降序）灌入。
+        add_tag_table(conn)?;
+        conn.pragma_update(None, "user_version", 11)?;
+    }
+    if version < 12 {
+        // P1-11：同步版本语言。sync_version 列早就预留了，但一直没人维护；
+        // 这次补上设备前缀与触发器，让每次写入都自动推进逻辑时钟。
+        add_sync_clock(conn)?;
+        conn.pragma_update(None, "user_version", 12)?;
+    }
+    if version < 13 {
+        // 旧版 CSV 导入把「选择题 / 填空」写成了 QA 类型，题型下拉框里会多出
+        // 一个同名的「选择题」。这里把类型归位，再把同名同字段的题型合并。
+        dedupe_notetypes(conn)?;
+        conn.pragma_update(None, "user_version", 13)?;
+    }
+    if version < 14 {
+        // 知识卡：正文必填，附题存在 card.config.questions（选择/填空/问答，可多道）。
+        // 固定 id + OR IGNORE，老库补种与新库 seed 走同一条路，重复执行不会建出两张。
+        seed_knowledge_notetype(conn)?;
+        conn.pragma_update(None, "user_version", 14)?;
+    }
+    Ok(())
+}
+
+/// v13 → v14：给老库补一张内置「知识卡」题型。
+///
+/// 基线 `notetype.type` 上有 CHECK，只认老四种，SQLite 又改不了约束，
+/// 所以老库得走一次「建新表 → 拷行 → DROP → RENAME」（v9 同一套路）：
+/// 外键暂时关掉再开，重建后补回逻辑时钟触发器。新库的基线已经带上 KNOWLEDGE，
+/// 检测到了就跳过重建，避免每次启动都做无谓的表结构搬移。
+fn seed_knowledge_notetype(conn: &Connection) -> rusqlite::Result<()> {
+    let ddl: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notetype'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !ddl.contains("KNOWLEDGE") {
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             BEGIN;
+             CREATE TABLE notetype_v14 (
+                 id           TEXT PRIMARY KEY,
+                 name         TEXT NOT NULL,
+                 type         TEXT NOT NULL
+                               CHECK (type IN ('NOTE', 'QA', 'CHOICE', 'CLOZE', 'KNOWLEDGE')),
+                 fields       TEXT NOT NULL,
+                 templates    TEXT NOT NULL,
+                 created_at   INTEGER NOT NULL,
+                 updated_at   INTEGER NOT NULL,
+                 sync_version INTEGER NOT NULL DEFAULT 0,
+                 sync_device  TEXT NOT NULL DEFAULT '',
+                 deleted      INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO notetype_v14
+                 SELECT id, name, type, fields, templates, created_at, updated_at,
+                        sync_version, sync_device, deleted
+                 FROM notetype;
+             DROP TABLE notetype;
+             ALTER TABLE notetype_v14 RENAME TO notetype;
+             COMMIT;
+             PRAGMA foreign_keys=ON;",
+        )?;
+        create_sync_triggers(conn, "notetype")?;
+    }
+    let now = now_ms();
+    conn.execute(
+        "INSERT OR IGNORE INTO notetype
+             (id, name, type, fields, templates, created_at, updated_at)
+         VALUES ('00000000-0000-0000-0000-000000000005', '知识卡', 'KNOWLEDGE', ?1, ?2, ?3, ?3)",
+        params![
+            r#"[{"name":"内容","order":0}]"#,
+            r#"[{"name":"Card 1","front":"{{内容}}","back":"{{内容}}"}]"#,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// v12 → v13：收拾历史上被写成 QA 的「选择题 / 填空」题型。
+///
+/// 旧版 CSV 导入只用「类型」列当题型显示名，type 却固定写 QA；导一次「选择题」
+/// 就会多出一行 name=选择题 / type=QA，和新库自带的 CHOICE 选择题并排出现。
+/// 处理分两步：
+///
+///   1. 名字明确指向原生题型的（选择题 / 填空 / 正反面），把 type 纠正回来；
+///   2. 同名同类型只留最早创建的那一行，卡片（含软删的）先挪过去。
+///
+/// 字段集合不一致就跳过合并——硬合会把独有字段的内容变成空白，宁可留着让人看。
+fn dedupe_notetypes(conn: &Connection) -> rusqlite::Result<()> {
+    let now = now_ms();
+    conn.execute(
+        "UPDATE notetype SET type = CASE
+             WHEN name LIKE '%填空%' THEN 'CLOZE'
+             WHEN name LIKE '%选择%' THEN 'CHOICE'
+             WHEN name LIKE '%正反面%' OR name LIKE '%笔记%' THEN 'NOTE'
+             ELSE type END,
+             updated_at = ?1
+         WHERE deleted = 0 AND (
+             (name LIKE '%填空%' AND type <> 'CLOZE') OR
+             (name LIKE '%选择%' AND type <> 'CHOICE') OR
+             ((name LIKE '%正反面%' OR name LIKE '%笔记%') AND type <> 'NOTE')
+         )",
+        params![now],
+    )?;
+
+    let groups: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT name, type FROM notetype
+              WHERE deleted = 0
+              GROUP BY name, type
+             HAVING COUNT(*) > 1",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+
+    for (name, ty) in groups {
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, fields FROM notetype
+                  WHERE deleted = 0 AND name = ?1 AND type = ?2
+                  ORDER BY created_at, id",
+            )?;
+            let rows = stmt.query_map(params![name, ty], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let Some((keep_id, keep_fields)) = rows.first() else {
+            continue;
+        };
+        let keep_names = notetype_field_names(keep_fields);
+        let tx = conn.unchecked_transaction()?;
+        for (drop_id, drop_fields) in rows.iter().skip(1) {
+            if notetype_field_names(drop_fields) != keep_names {
+                continue;
+            }
+            tx.execute(
+                "UPDATE card SET notetype_id = ?1, updated_at = ?2 WHERE notetype_id = ?3",
+                params![keep_id, now, drop_id],
+            )?;
+            tx.execute(
+                "UPDATE notetype SET deleted = 1, updated_at = ?1 WHERE id = ?2",
+                params![now, drop_id],
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// 题型的字段名集合，排序后方便直接比较（字段顺序不同不算不一致）。
+fn notetype_field_names(raw: &str) -> Vec<String> {
+    let mut names: Vec<String> = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| f.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// v10 → v11：建 `tag` 目录表，并把存量卡上的标签灌进去。
+///
+/// 幂等：迁移中断重试时已灌入的标签按名字跳过；同名但已软删的复活，
+/// 不另建一行，避免以后贴回同一个标签时出现两条。
+fn add_tag_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tag (
+             id          TEXT PRIMARY KEY,
+             name        TEXT NOT NULL,
+             color       TEXT NOT NULL DEFAULT '',
+             sort_key    TEXT NOT NULL,
+             deleted     INTEGER NOT NULL DEFAULT 0,
+             created_at  INTEGER NOT NULL,
+             updated_at  INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_tag_active ON tag(deleted, sort_key);",
+    )?;
+
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    let existing: Vec<String> = {
+        let mut s = tx.prepare("SELECT name FROM tag")?;
+        let rows = s.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut stmt = tx.prepare(
+        "SELECT je.value AS name, COUNT(*) AS n
+         FROM card c, json_each(c.tags) je
+         WHERE c.deleted = 0
+         GROUP BY name
+         ORDER BY n DESC, name",
+    )?;
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let mut last: Option<String> = tx.query_row(
+        "SELECT sort_key FROM tag WHERE deleted = 0 ORDER BY sort_key DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    ).optional()?;
+    for name in names {
+        if existing.contains(&name) {
+            // 可能是上次迁移留下的活跃行，也可能是被用户删过的墓碑；后者复活。
+            tx.execute(
+                "UPDATE tag SET deleted = 0, updated_at = ?1 WHERE name = ?2 AND deleted = 1",
+                params![now, name],
+            )?;
+            // 活跃行已在，跳过建新行（sort_key 保持原样）
+            if tx.query_row(
+                "SELECT COUNT(*) FROM tag WHERE name = ?1 AND deleted = 0",
+                params![name],
+                |r| r.get::<_, i64>(0),
+            )? > 0 {
+                continue;
+            }
+        }
+        let key = key_after(last.as_deref());
+        tx.execute(
+            "INSERT INTO tag (id, name, color, sort_key, deleted, created_at, updated_at)
+             VALUES (?1, ?2, '', ?3, 0, ?4, ?4)",
+            params![uuid::Uuid::new_v4().to_string(), name, key, now],
+        )?;
+        last = Some(key);
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -330,6 +599,96 @@ fn add_review_log_before_columns(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// 表里是否已经有这一列（迁移幂等判断用）。
+/// v11 → v12：逻辑时钟。给参与同步的表加 `sync_device` 列，
+/// 并建 AFTER INSERT/UPDATE 触发器自动推进 (lamport, device)。
+///
+/// 触发器里判断 `NEW.sync_version = OLD.sync_version`：正常写入没指定版本，
+/// 触发器补上；合并远端时显式写了版本，触发器不介入（保留远端时钟）。
+/// 这样 90 多处写 SQL 一行都不用改，也不会漏。
+fn add_sync_clock(conn: &Connection) -> rusqlite::Result<()> {
+    let tables = ["notetype", "deck", "card", "review", "review_log", "tag"];
+    for t in tables {
+        if !has_column(conn, t, "sync_device")? {
+            conn.execute(
+                &format!("ALTER TABLE {t} ADD COLUMN sync_device TEXT NOT NULL DEFAULT ''"),
+                [],
+            )?;
+        }
+    }
+    // tag 表原本没有 sync_version，补上（其余表 schema 里已预留）
+    if !has_column(conn, "tag", "sync_version")? {
+        conn.execute(
+            "ALTER TABLE tag ADD COLUMN sync_version INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+
+    // app_setting 里没有这两个键时补默认值：device_id 在首次用到时才生成，
+    // lamport 从当前所有行的最大 sync_version 起算，避免新计数比存量小。
+    let max_v: i64 = {
+        let mut best = 0i64;
+        for t in tables {
+            let v: i64 = conn
+                .query_row(&format!("SELECT COALESCE(MAX(sync_version), 0) FROM {t}"), [], |r| r.get(0))
+                .unwrap_or(0);
+            best = best.max(v);
+        }
+        best
+    };
+    let now = now_ms();
+    // 两个键都要有初值，否则触发器的子查询返回 NULL、撞 sync_device 的 NOT NULL。
+    // device_id 在首次同步时由 sync::device_id 换成真 UUID；这里给个空串占位。
+    conn.execute(
+        "INSERT OR IGNORE INTO app_setting (key, value, updated_at) VALUES ('sync_lamport', ?1, ?2)",
+        params![max_v.to_string(), now],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO app_setting (key, value, updated_at) VALUES ('sync_device_id', '', ?1)",
+        params![now],
+    )?;
+
+    for t in tables {
+        create_sync_triggers(conn, t)?;
+    }
+    Ok(())
+}
+
+/// 给一张表建逻辑时钟触发器。v14 重建 notetype 后会掉触发器，
+/// 这里抽出来共用，避免两处 SQL 抄歪。
+fn create_sync_triggers(conn: &Connection, t: &str) -> rusqlite::Result<()> {
+    // INSERT：没显式给版本（=0）时补一个。SQLite 触发器不能改 NEW，
+    // 所以用 AFTER INSERT 再 UPDATE 一行；WHEN 条件挡住合并时的显式版本。
+    // 内部 UPDATE 会把 sync_version 改成非 0，不会再触发本触发器，无递归。
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS sync_{t}_ins AFTER INSERT ON {t}
+         WHEN NEW.sync_version = 0
+         BEGIN
+             UPDATE app_setting
+                SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+              WHERE key = 'sync_lamport';
+             UPDATE {t}
+                SET sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+                    sync_device = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+              WHERE rowid = NEW.rowid;
+         END;"
+    ))?;
+    // UPDATE：同上，只在版本没显式变化时推进。
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS sync_{t}_upd AFTER UPDATE ON {t}
+         WHEN NEW.sync_version = OLD.sync_version
+         BEGIN
+             UPDATE app_setting
+                SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+              WHERE key = 'sync_lamport';
+             UPDATE {t}
+                SET sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+                    sync_device = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+              WHERE rowid = NEW.rowid;
+         END;"
+    ))?;
+    Ok(())
+}
+
 fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let names = stmt
@@ -518,6 +877,13 @@ fn seed_notetypes(conn: &Connection) -> rusqlite::Result<()> {
             r#"[{"name":"内容","order":0},{"name":"解析","order":1}]"#,
             r#"[{"name":"Card 1","front":"{{cloze:内容}}","back":"{{cloze:内容}}"}]"#,
         ),
+        (
+            "00000000-0000-0000-0000-000000000005",
+            "知识卡",
+            "KNOWLEDGE",
+            r#"[{"name":"内容","order":0}]"#,
+            r#"[{"name":"Card 1","front":"{{内容}}","back":"{{内容}}"}]"#,
+        ),
     ];
     for (id, name, ty, fields, templates) in seeds {
         conn.execute(
@@ -562,7 +928,6 @@ fn key_after(prev: Option<&str>) -> String {
 
 /// 在 `lower` 与 `upper` 之间生成键，任一端为 None 表示该侧无界。
 /// 两侧都无界得到初始键；两端相等或逆序返回 None。
-#[allow(dead_code)] // 拖拽排序接入后启用
 pub fn sort_key_between(lower: Option<&str>, upper: Option<&str>) -> Option<String> {
     let lo = lower.and_then(|s| FractionalIndex::from_string(s).ok());
     let hi = upper.and_then(|s| FractionalIndex::from_string(s).ok());
@@ -654,7 +1019,10 @@ pub struct DeckNode {
     pub daily_new_limit: Option<i64>,
     pub daily_review_limit: Option<i64>,
     pub collapsed: bool,
+    /// 直属卡片数（不含子组）
     pub card_count: i64,
+    /// 含所有后代卡组的卡片总数，侧栏与父组视图显示这个
+    pub total_card_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -700,7 +1068,9 @@ pub fn list_decks(conn: &Connection) -> rusqlite::Result<Vec<DeckNode>> {
     let mut stmt = conn.prepare(
         "SELECT d.id, d.name, d.parent_id, d.path, d.depth, d.sort_key,
                 d.daily_new_limit, d.daily_review_limit, d.collapsed,
-                (SELECT COUNT(*) FROM card c WHERE c.deck_id = d.id AND c.deleted = 0)
+                (SELECT COUNT(*) FROM card c WHERE c.deck_id = d.id AND c.deleted = 0),
+                (SELECT COUNT(*) FROM card c JOIN deck sub ON sub.id = c.deck_id
+                 WHERE c.deleted = 0 AND sub.deleted = 0 AND sub.path LIKE d.path || '%')
          FROM deck d
          WHERE d.deleted = 0
          ORDER BY d.depth, d.sort_key",
@@ -717,9 +1087,13 @@ pub fn list_decks(conn: &Connection) -> rusqlite::Result<Vec<DeckNode>> {
             daily_review_limit: r.get(7)?,
             collapsed: r.get::<_, i64>(8)? != 0,
             card_count: r.get(9)?,
+            total_card_count: r.get(10)?,
         })
     })?;
-    rows.collect()
+    // 返回深度优先序：侧栏和卡组选择器都直接按这个顺序渲染，
+    // 靠 depth 缩进表现层级。全局按 depth 排会把不同父级的子组串到一起。
+    let flat: Vec<DeckNode> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(flatten_decks(flat))
 }
 
 pub fn create_deck(
@@ -760,6 +1134,7 @@ pub fn create_deck(
         daily_review_limit: None,
         collapsed: false,
         card_count: 0,
+        total_card_count: 0,
     })
 }
 
@@ -832,6 +1207,136 @@ pub fn move_deck(conn: &Connection, id: &str, new_parent: Option<&str>) -> rusql
     Ok(())
 }
 
+/// 把卡组插到 `before` 之前，成为它的同级兄弟。
+///
+/// 与 `move_deck` 的区别只在落位：`move_deck` 追加到新父级末尾，这里插到目标
+/// 前面（`sort_key` 取目标前一个兄弟与目标之间）。`path` / `depth` 仍按目标的
+/// 父级重算，所以「拖到某个一级组的上沿」= 变成同级第一个。
+pub fn reorder_deck_before(conn: &Connection, id: &str, before: &str) -> rusqlite::Result<()> {
+    if id == before {
+        return Ok(());
+    }
+    let (old_path, old_depth): (String, i64) = conn.query_row(
+        "SELECT path, depth FROM deck WHERE id = ?1 AND deleted = 0",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (b_parent, b_path, b_key): (Option<String>, String, String) = conn.query_row(
+        "SELECT parent_id, path, sort_key FROM deck WHERE id = ?1 AND deleted = 0",
+        params![before],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+
+    // 目标在自己子树里：插到它前面等于把子树搬进自己内部，成环
+    if b_path.starts_with(&old_path) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "不能把卡组移到它的子卡组下面".into(),
+        ));
+    }
+
+    let (parent_path, parent_depth) = match b_parent.as_deref() {
+        Some(pid) => conn.query_row(
+            "SELECT path, depth FROM deck WHERE id = ?1 AND deleted = 0",
+            params![pid],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )?,
+        None => (String::new(), -1),
+    };
+
+    // 目标前面那个兄弟的键；自己是它前面的兄弟时要跳过自己
+    let prev_key: Option<String> = match b_parent.as_deref() {
+        Some(pid) => conn
+            .query_row(
+                "SELECT sort_key FROM deck
+                  WHERE deleted = 0 AND parent_id = ?1 AND sort_key < ?2 AND id <> ?3
+                  ORDER BY sort_key DESC LIMIT 1",
+                params![pid, b_key, id],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT sort_key FROM deck
+                  WHERE deleted = 0 AND parent_id IS NULL AND sort_key < ?1 AND id <> ?2
+                  ORDER BY sort_key DESC LIMIT 1",
+                params![b_key, id],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    let new_key = sort_key_between(prev_key.as_deref(), Some(&b_key))
+        .ok_or_else(|| rusqlite::Error::InvalidParameterName("排序键空间已用尽".into()))?;
+
+    let new_path = if parent_path.is_empty() {
+        format!("/{id}/")
+    } else {
+        format!("{parent_path}{id}/")
+    };
+    let new_depth = parent_depth + 1;
+    let shift = new_depth - old_depth;
+    let now = now_ms();
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE deck SET path = ?1, depth = ?2, parent_id = ?3, sort_key = ?4, updated_at = ?5
+         WHERE id = ?6",
+        params![new_path, new_depth, b_parent, new_key, now, id],
+    )?;
+    if new_path != old_path {
+        tx.execute(
+            "UPDATE deck
+                SET path = replace(path, ?1, ?2),
+                    depth = depth + ?3,
+                    updated_at = ?4
+              WHERE deleted = 0 AND id <> ?5 AND path LIKE ?6",
+            params![old_path, new_path, shift, now, id, format!("{old_path}%")],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// 把平铺列表按 parent 关系重排成深度优先序，同级按 `sort_key`。
+/// 父级缺失（被软删）的节点当根处理，避免整棵子树从侧栏消失。
+fn flatten_decks(all: Vec<DeckNode>) -> Vec<DeckNode> {
+    use std::collections::HashMap;
+    let mut by_parent: HashMap<Option<String>, Vec<DeckNode>> = HashMap::new();
+    let ids: std::collections::HashSet<String> = all.iter().map(|d| d.id.clone()).collect();
+    for d in all {
+        let key = match &d.parent_id {
+            Some(p) if ids.contains(p) => Some(p.clone()),
+            _ => None,
+        };
+        by_parent.entry(key).or_default().push(d);
+    }
+    for v in by_parent.values_mut() {
+        v.sort_by(|a, b| a.sort_key.cmp(&b.sort_key).then_with(|| a.name.cmp(&b.name)));
+    }
+    fn walk(
+        parent: Option<String>,
+        map: &mut std::collections::HashMap<Option<String>, Vec<DeckNode>>,
+        out: &mut Vec<DeckNode>,
+    ) {
+        if let Some(mut kids) = map.remove(&parent) {
+            for d in kids.drain(..) {
+                let id = d.id.clone();
+                out.push(d);
+                walk(Some(id), map, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(None, &mut by_parent, &mut out);
+    // 成环或父链断裂的脏数据走不到根，兜底按 depth/sort_key 追加，
+    // 宁可层级显示不完美，也不能让卡组从侧栏凭空消失
+    if !by_parent.is_empty() {
+        let mut rest: Vec<DeckNode> = by_parent.into_values().flatten().collect();
+        rest.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.sort_key.cmp(&b.sort_key)));
+        out.extend(rest);
+    }
+    out
+}
+
 // ---------------- 卡片 ----------------
 
 /// list_cards 与搜索共用的列顺序，map_card_row 按此索引取值。
@@ -878,6 +1383,15 @@ pub struct CardFilter {
     pub tag: Option<String>,
     pub notetype_type: Option<String>,
     pub sort: Option<String>,
+    /// 父组视图：连子组的卡一起取（按 deck.path 前缀），默认只取直属卡。
+    #[serde(default)]
+    pub include_children: bool,
+    /// 搜索语法 `is:wrong`：只有 wrong_count > 0 的卡
+    #[serde(default)]
+    pub wrong_only: bool,
+    /// 搜索语法 `is:suspended`：只有暂停的卡
+    #[serde(default)]
+    pub suspended_only: bool,
 }
 
 pub fn list_cards(
@@ -924,12 +1438,21 @@ pub fn list_cards_filtered(
     conn: &Connection,
     filter: &CardFilter,
 ) -> rusqlite::Result<Vec<CardSummary>> {
+    let prefix = if filter.include_children {
+        crate::review::subtree_prefix(conn, filter.deck_id.as_deref())?
+    } else {
+        None
+    };
+    // ?4 为子树前缀：NULL 时走「直属卡」，非 NULL 时走「本组 + 所有后代」
     let sql = format!(
         "SELECT {CARD_SELECT_COLUMNS}
          FROM card c
          JOIN notetype n ON n.id = c.notetype_id
          WHERE c.deleted = 0
-           AND (?1 IS NULL OR c.deck_id = ?1)
+           AND (?1 IS NULL
+                OR (?4 IS NULL AND c.deck_id = ?1)
+                OR c.deck_id IN
+                   (SELECT id FROM deck WHERE deleted = 0 AND path LIKE ?4))
            AND (?2 IS NULL OR n.type = ?2)
            AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value = ?3))
          ORDER BY {}",
@@ -941,7 +1464,8 @@ pub fn list_cards_filtered(
         params![
             filter.deck_id.as_deref(),
             filter.notetype_type.as_deref(),
-            filter.tag.as_deref()
+            filter.tag.as_deref(),
+            prefix.as_deref()
         ],
         map_card_row,
     )?;
@@ -1072,6 +1596,10 @@ pub(crate) fn insert_card_row(
     let fields_str = serde_json::to_string(fields).unwrap_or_else(|_| "{}".into());
     let tags_str = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
     let config_str = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());
+    // 建卡 / 导入都走这里，顺手补齐标签目录，否则导入的新标签不会出现在侧栏
+    for t in tags {
+        ensure_tag(conn, t)?;
+    }
     let gids = review_gids(conn, notetype_id, fields)?;
     let ords = template_ords(conn, notetype_id)?;
 
@@ -1103,6 +1631,72 @@ pub fn list_notetypes(conn: &Connection) -> rusqlite::Result<Vec<NotetypeInfo>> 
     rows.collect()
 }
 
+/// 取该题型最近一张卡的字段，给模板预览当样本。空库返回 None，由调用方造占位字段。
+pub fn sample_card_fields(
+    conn: &Connection,
+    notetype_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT fields FROM card WHERE notetype_id = ?1 AND deleted = 0
+         ORDER BY created_at DESC LIMIT 1",
+        params![notetype_id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+}
+
+/// 只改现有题型的模板正反面。
+///
+/// 刻意不允许增删模板或改模板名：`review` 的主键含 `template_ord`，
+/// 模板数量一变就要重算复习单元，那是另一个量级的改动。
+pub fn update_notetype_templates(
+    conn: &Connection,
+    id: &str,
+    templates: &serde_json::Value,
+) -> rusqlite::Result<()> {
+    let old_raw: String = conn.query_row(
+        "SELECT templates FROM notetype WHERE id = ?1 AND deleted = 0",
+        params![id],
+        |r| r.get(0),
+    )?;
+    let old: serde_json::Value = serde_json::from_str(&old_raw).unwrap_or(serde_json::Value::Null);
+    let old_arr = old
+        .as_array()
+        .ok_or_else(|| rusqlite::Error::InvalidParameterName("原题型没有模板数组".into()))?;
+    let new_arr = templates
+        .as_array()
+        .ok_or_else(|| rusqlite::Error::InvalidParameterName("模板必须是数组".into()))?;
+    if new_arr.is_empty() || new_arr.len() != old_arr.len() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "只能修改现有模板，不能增删".into(),
+        ));
+    }
+    for (i, tpl) in new_arr.iter().enumerate() {
+        let name = tpl.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let old_name = old_arr[i].get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name != old_name {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "模板名称不能改".into(),
+            ));
+        }
+        for key in ["front", "back"] {
+            if tpl.get(key).and_then(|v| v.as_str()).is_none() {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "第 {} 个模板缺少 {key}",
+                    i + 1
+                )));
+            }
+        }
+    }
+    let json = serde_json::to_string(templates)
+        .map_err(|e| rusqlite::Error::InvalidParameterName(format!("模板写不回 JSON：{e}")))?;
+    conn.execute(
+        "UPDATE notetype SET templates = ?1, updated_at = ?2 WHERE id = ?3 AND deleted = 0",
+        params![json, now_ms(), id],
+    )?;
+    Ok(())
+}
+
 pub fn deck_stats(conn: &Connection) -> rusqlite::Result<DeckStats> {
     let total_cards: i64 =
         conn.query_row("SELECT COUNT(*) FROM card WHERE deleted = 0", [], |r| r.get(0))?;
@@ -1118,18 +1712,19 @@ pub fn deck_stats(conn: &Connection) -> rusqlite::Result<DeckStats> {
         [],
         |r| r.get(0),
     )?;
-    let today = crate::review::local_midnight_ms(conn, 0)?;
-    let due_today: i64 = conn.query_row(
+    // 到期判定用「此刻」：due_date 已是精确到分钟的时刻，
+    // 用零点会把几小时后才到期的也提前算成今天该复习。
+    let due_now: i64 = conn.query_row(
         "SELECT COUNT(*) FROM review r JOIN card c ON c.id = r.card_id
          WHERE r.deleted = 0 AND c.deleted = 0 AND r.suspended = 0
            AND r.state != 'new' AND r.due_date <= ?1",
-        params![today],
+        params![now_ms()],
         |r| r.get(0),
     )?;
     Ok(DeckStats {
         total_cards,
         total_decks,
-        due_today,
+        due_today: due_now,
         new_cards,
     })
 }
@@ -1388,13 +1983,53 @@ pub fn update_card_with_config(
     tags: Vec<String>,
     config: serde_json::Value,
 ) -> rusqlite::Result<()> {
+    update_card_inner(conn, id, fields, tags, config, None)
+}
+
+/// 编辑页换题型：字段由前端按字段顺序搬过来了，这里只负责落库。
+///
+/// 不另起一套写卡逻辑——换题型和改内容走同一个事务、同一套
+/// `sync_review_units` + FTS 维护。复习单元按 (模板序号, gid) 对齐：
+/// （0, -1）这类已有单元会保留进度；填空组号变了才新增对应单元。
+pub fn change_card_notetype(
+    conn: &Connection,
+    id: &str,
+    notetype_id: &str,
+    fields: serde_json::Value,
+    tags: Vec<String>,
+    config: serde_json::Value,
+) -> rusqlite::Result<()> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM notetype WHERE id = ?1 AND deleted = 0",
+        params![notetype_id],
+        |r| r.get(0),
+    )?;
+    if exists == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    update_card_inner(conn, id, fields, tags, config, Some(notetype_id))
+}
+
+fn update_card_inner(
+    conn: &Connection,
+    id: &str,
+    fields: serde_json::Value,
+    tags: Vec<String>,
+    config: serde_json::Value,
+    new_notetype: Option<&str>,
+) -> rusqlite::Result<()> {
     let fields_str = serde_json::to_string(&fields).unwrap_or_else(|_| "{}".into());
     let tags_str = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
     let config_str = serde_json::to_string(&config).unwrap_or_else(|_| "{}".into());
     let tx = conn.unchecked_transaction()?;
+    for t in &tags {
+        ensure_tag(&tx, t)?;
+    }
     let n = tx.execute(
-        "UPDATE card SET fields = ?1, tags = ?2, config = ?3, updated_at = ?4 WHERE id = ?5 AND deleted = 0",
-        params![fields_str, tags_str, config_str, now_ms(), id],
+        "UPDATE card SET notetype_id = COALESCE(?6, notetype_id),
+             fields = ?1, tags = ?2, config = ?3, updated_at = ?4
+         WHERE id = ?5 AND deleted = 0",
+        params![fields_str, tags_str, config_str, now_ms(), id, new_notetype],
     )?;
     if n == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -1520,6 +2155,63 @@ pub fn set_cards_suspended(
     Ok(n)
 }
 
+/// 手动改到期：只动 `due_date`，不动 interval / ease / state / wrong_count。
+///
+/// 刻意不写 `review_log`：撤销评分认的是「最后一条未作废的日志」，
+/// 手动改到期写进去会被当成一次评分回写，把调度冲掉。
+/// 允许把到期改到过去（想立刻练），但拒绝超过十年后的时间戳，防手滑输错年份。
+pub fn set_cards_due(
+    conn: &Connection,
+    ids: &[String],
+    due_at: i64,
+) -> rusqlite::Result<usize> {
+    if due_at <= 0 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "due_at 必须是毫秒时间戳".into(),
+        ));
+    }
+    let now = now_ms();
+    if due_at > now + 10 * 365 * 24 * 3600 * 1000 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "到期时间不能超过十年后".into(),
+        ));
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut n = 0;
+    for id in ids {
+        n += tx.execute(
+            "UPDATE review SET due_date = ?1, updated_at = ?2
+             WHERE card_id = ?3 AND deleted = 0 AND due_date <> ?1",
+            params![due_at, now, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
+/// 重置进度：把这张卡的所有复习单元退回新卡初值，并清掉暂停。
+///
+/// `review_log` 一行不动——那是学习历史与撤销凭据，重置调度不等于抹掉记录。
+/// `wrong_count` 归零是刻意的：否则「重置后还是错题」，巩固队列照旧出这张卡。
+pub fn reset_cards_progress(conn: &Connection, ids: &[String]) -> rusqlite::Result<usize> {
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    let mut n = 0;
+    for id in ids {
+        n += tx.execute(
+            "UPDATE review SET
+                 interval = 0, ease_factor = 2.5, repetitions = 0, lapses = 0,
+                 state = 'new', due_date = ?1, wrong_count = 0,
+                 last_wrong_at = NULL, first_seen_at = NULL,
+                 suspended = 0, updated_at = ?1
+             WHERE card_id = ?2 AND deleted = 0",
+            params![now, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
 /// 批量移动到另一个卡组，按传入顺序追加到目标末尾。
 ///
 /// `sort_key` 逐张往后长，不沿用原来的键——旧键只在原卡组里有序，
@@ -1563,6 +2255,10 @@ pub fn add_tags(conn: &Connection, ids: &[String], tags: &[String]) -> rusqlite:
 
     let now = now_ms();
     let tx = conn.unchecked_transaction()?;
+    // 贴标签的同时把目录补齐，CSV / Anki 导入的新标签才会出现在侧栏
+    for t in &add {
+        ensure_tag(&tx, t)?;
+    }
     let mut n = 0;
     for id in ids {
         let row: Option<(String, String)> = tx
@@ -1603,31 +2299,179 @@ pub fn add_tags(conn: &Connection, ids: &[String], tags: &[String]) -> rusqlite:
 // ---------------- 标签 ----------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TagStat {
+    /// tag 表主键，改色 / 排序按它定位
+    pub id: String,
+    /// 标签名（保留 `tag` 字段名，界面不用跟着改名）
     pub tag: String,
+    pub color: String,
+    pub sort_key: String,
     /// 用了这个标签的卡片数（只算未删除的）
     pub count: i64,
 }
 
-/// 全库标签清单，按使用次数降序、同次数按名字排。
+fn clean_tag_name(name: &str) -> String {
+    name.trim().trim_start_matches('#').trim().to_string()
+}
+
+/// 取回单个标签的当前状态（新建后回显用）。
+fn tag_by_id(conn: &Connection, id: &str) -> rusqlite::Result<TagStat> {
+    conn.query_row(
+        "SELECT t.id, t.name, t.color, t.sort_key, COUNT(c.id) AS n
+         FROM tag t
+         LEFT JOIN card c ON c.deleted = 0
+           AND EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value = t.name)
+         WHERE t.id = ?1 AND t.deleted = 0
+         GROUP BY t.id",
+        params![id],
+        |r| {
+            Ok(TagStat {
+                id: r.get(0)?,
+                tag: r.get(1)?,
+                color: r.get(2)?,
+                sort_key: r.get(3)?,
+                count: r.get(4)?,
+            })
+        },
+    )
+}
+
+/// 全库标签目录（含 count = 0 的空标签），按用户拖出来的顺序排。
 ///
-/// `json_each` 展开 `card.tags`：标签存在卡上、没有独立的 tag 表，
-/// 所以「所有标签」只能这样聚合出来。几千张卡也只是扫一遍 JSON。
+/// 计数仍走 `json_each(c.tags)`——卡片上的实际贴标签是权威数据，
+/// tag 表只管名字 / 颜色 / 顺序，两边在 CRUD 里同步。
 pub fn list_tags(conn: &Connection) -> rusqlite::Result<Vec<TagStat>> {
     let mut stmt = conn.prepare(
-        "SELECT je.value AS tag, COUNT(*) AS n
-         FROM card c, json_each(c.tags) je
-         WHERE c.deleted = 0
-         GROUP BY tag
-         ORDER BY n DESC, tag",
+        "SELECT t.id, t.name, t.color, t.sort_key, COUNT(c.id) AS n
+         FROM tag t
+         LEFT JOIN card c ON c.deleted = 0
+           AND EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value = t.name)
+         WHERE t.deleted = 0
+         GROUP BY t.id
+         ORDER BY t.sort_key",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(TagStat {
-            tag: r.get(0)?,
-            count: r.get(1)?,
+            id: r.get(0)?,
+            tag: r.get(1)?,
+            color: r.get(2)?,
+            sort_key: r.get(3)?,
+            count: r.get(4)?,
         })
     })?;
     rows.collect()
+}
+
+/// 确保 tag 表里有一个活跃的同名标签，返回它的 id。
+///
+/// 供 `add_tags` 使用：CSV / Anki 导入贴上新标签时不用界面先建一遍。
+/// 同名墓碑直接复活，免得以后出现两条同名标签。
+pub(crate) fn ensure_tag(conn: &Connection, name: &str) -> rusqlite::Result<String> {
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM tag WHERE name = ?1 AND deleted = 0",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
+    }
+    let now = now_ms();
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM tag WHERE name = ?1 AND deleted = 1 ORDER BY updated_at DESC LIMIT 1",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()?
+    {
+        conn.execute(
+            "UPDATE tag SET deleted = 0, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        return Ok(id);
+    }
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT sort_key FROM tag WHERE deleted = 0 ORDER BY sort_key DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let key = key_after(last.as_deref());
+    let id = uuid::Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO tag (id, name, color, sort_key, deleted, created_at, updated_at)
+         VALUES (?1, ?2, '', ?3, 0, ?4, ?4)",
+        params![id, name, key, now],
+    )?;
+    Ok(id)
+}
+
+/// 新建空标签（count = 0 也会出现在侧栏）。已有同名活跃标签时直接返回它。
+pub fn create_tag(conn: &Connection, name: &str) -> rusqlite::Result<TagStat> {
+    let name = clean_tag_name(name);
+    if name.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("标签名不能为空".into()));
+    }
+    let tx = conn.unchecked_transaction()?;
+    let id = ensure_tag(&tx, &name)?;
+    tx.commit()?;
+    tag_by_id(conn, &id)
+}
+
+/// 改标签颜色。`color` 为 `#RRGGBB` 或空串（恢复默认）。
+pub fn set_tag_color(conn: &Connection, id: &str, color: &str) -> rusqlite::Result<bool> {
+    let color = color.trim();
+    if !color.is_empty()
+        && !(color.len() == 7
+            && color.starts_with('#')
+            && color[1..].chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "颜色要写成 #RRGGBB 或留空".into(),
+        ));
+    }
+    Ok(conn.execute(
+        "UPDATE tag SET color = ?1, updated_at = ?2 WHERE id = ?3 AND deleted = 0",
+        params![color, now_ms(), id],
+    )? > 0)
+}
+
+/// 拖排序：插到 `prev` 与 `next` 之间（两个邻居都不含自己）。
+pub fn reorder_tag(
+    conn: &Connection,
+    id: &str,
+    prev: Option<&str>,
+    next: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let prev_key: Option<String> = prev
+        .map(|p| {
+            conn.query_row(
+                "SELECT sort_key FROM tag WHERE id = ?1",
+                params![p],
+                |r| r.get::<_, String>(0),
+            )
+        })
+        .transpose()?;
+    let next_key: Option<String> = next
+        .map(|p| {
+            conn.query_row(
+                "SELECT sort_key FROM tag WHERE id = ?1",
+                params![p],
+                |r| r.get::<_, String>(0),
+            )
+        })
+        .transpose()?;
+    let Some(key) = sort_key_between(prev_key.as_deref(), next_key.as_deref()) else {
+        return Ok(false);
+    };
+    Ok(conn.execute(
+        "UPDATE tag SET sort_key = ?1, updated_at = ?2 WHERE id = ?3",
+        params![key, now_ms(), id],
+    )? > 0)
 }
 
 /// 把 `tag` 在哪几张卡上出现过找出来（含 tags 与 fields，重建索引要用）。
@@ -1648,8 +2492,8 @@ fn cards_with_tag(
 /// 改标签名：逐张卡把 `old` 换成 `new`，同名标签合并去重，顺手重建索引。
 /// 返回被改动的卡片数。
 pub fn rename_tag(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<usize> {
-    let old = old.trim().trim_start_matches('#').trim();
-    let new = new.trim().trim_start_matches('#').trim();
+    let old = clean_tag_name(old);
+    let new = clean_tag_name(new);
     if old.is_empty() || new.is_empty() {
         return Err(rusqlite::Error::InvalidParameterName("标签名不能为空".into()));
     }
@@ -1659,7 +2503,25 @@ pub fn rename_tag(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<u
 
     let now = now_ms();
     let tx = conn.unchecked_transaction()?;
-    let targets = cards_with_tag(&tx, old)?;
+    // 目录同步：撞到已有标签就把旧行埋掉，颜色沿用留下来的那一个，
+    // 卡片侧的去重逻辑会把两边标签合成一个。
+    let clash: bool = tx.query_row(
+        "SELECT COUNT(*) FROM tag WHERE name = ?1 AND deleted = 0",
+        params![new],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    if clash {
+        tx.execute(
+            "UPDATE tag SET deleted = 1, updated_at = ?1 WHERE name = ?2 AND deleted = 0",
+            params![now, old],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE tag SET name = ?1, updated_at = ?2 WHERE name = ?3 AND deleted = 0",
+            params![new, now, old],
+        )?;
+    }
+    let targets = cards_with_tag(&tx, &old)?;
     let mut n = 0;
     for (id, tags_json, fields_json) in targets {
         let mut tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
@@ -1687,18 +2549,23 @@ pub fn rename_tag(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<u
 
 /// 删掉一个标签：从所有卡上摘掉。返回被改动的卡片数。
 pub fn delete_tag(conn: &Connection, tag: &str) -> rusqlite::Result<usize> {
-    let tag = tag.trim().trim_start_matches('#').trim();
+    let tag = clean_tag_name(tag);
     if tag.is_empty() {
         return Ok(0);
     }
 
     let now = now_ms();
     let tx = conn.unchecked_transaction()?;
-    let targets = cards_with_tag(&tx, tag)?;
+    // 留墓碑而不是物理删：同名标签以后贴回来时复活同一行，颜色和顺序不丢
+    tx.execute(
+        "UPDATE tag SET deleted = 1, updated_at = ?1 WHERE name = ?2 AND deleted = 0",
+        params![now, tag],
+    )?;
+    let targets = cards_with_tag(&tx, &tag)?;
     let mut n = 0;
     for (id, tags_json, fields_json) in targets {
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-        let next: Vec<String> = tags.into_iter().filter(|t| t != tag).collect();
+        let next: Vec<String> = tags.into_iter().filter(|t| *t != tag).collect();
         let fields: serde_json::Value =
             serde_json::from_str(&fields_json).unwrap_or(serde_json::Value::Null);
         let merged = serde_json::to_string(&next).unwrap_or_else(|_| "[]".into());
@@ -1711,6 +2578,42 @@ pub fn delete_tag(conn: &Connection, tag: &str) -> rusqlite::Result<usize> {
     }
     tx.commit()?;
     Ok(n)
+}
+
+/// 批量删标签：从所有卡上一次摘掉多个标签。整批一个事务，返回被改动的卡片数（去重）。
+/// 每个标签都留墓碑，同名以后贴回来时复活同一行，颜色和顺序不丢。
+pub fn delete_tags(conn: &Connection, names: &[String]) -> rusqlite::Result<usize> {
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    // 一张卡可能同时贴了多个待删标签，用集合去重，别把改动次数算重
+    let mut touched: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in names {
+        let tag = clean_tag_name(raw);
+        if tag.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "UPDATE tag SET deleted = 1, updated_at = ?1 WHERE name = ?2 AND deleted = 0",
+            params![now, tag],
+        )?;
+        for (id, tags_json, fields_json) in cards_with_tag(&tx, &tag)? {
+            // 同一张卡在多个标签里出现时，第二遍读到的 tags_json 已经是摘过一遍的，
+            // 再 filter 是幂等的；但 FTS 要以最后一次的结果为准，所以每遍都重取。
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let next: Vec<String> = tags.into_iter().filter(|t| *t != tag).collect();
+            let fields: serde_json::Value =
+                serde_json::from_str(&fields_json).unwrap_or(serde_json::Value::Null);
+            let merged = serde_json::to_string(&next).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "UPDATE card SET tags = ?1, updated_at = ?2 WHERE id = ?3",
+                params![merged, now, id],
+            )?;
+            search::upsert(&tx, &id, &fields, &next)?;
+            touched.insert(id);
+        }
+    }
+    tx.commit()?;
+    Ok(touched.len())
 }
 
 /// 复制一张卡：字段、标签、卡组、模板、配置都沿用，复习进度重置为 new。
@@ -1845,7 +2748,8 @@ mod tests {
     fn temp_db() -> (Db, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("tiku-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("tiku.db");
-        let db = Db::open(&path).expect("open db");
+        let mut db = Db::open(&path).expect("open db");
+        db.2 = Some(dir.clone());
         (db, dir)
     }
 
@@ -1880,7 +2784,7 @@ mod tests {
         assert_eq!(flag, 0, "新建的复习单元默认未暂停");
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1897,22 +2801,23 @@ mod tests {
     }
 
     #[test]
-    fn migrate_seeds_four_notetypes() {
+    fn migrate_seeds_five_notetypes() {
         let (db, dir) = temp_db();
         let conn = db.0.lock().unwrap();
         let nts = list_notetypes(&conn).unwrap();
-        assert_eq!(nts.len(), 4);
+        assert_eq!(nts.len(), 5);
+        assert!(nts.iter().any(|n| n.r#type == "KNOWLEDGE"));
         let types: Vec<&str> = nts.iter().map(|n| n.r#type.as_str()).collect();
         assert!(types.contains(&"CLOZE"), "CLOZE 类型缺失: {types:?}");
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// v5 → v6：字段名中文化时，模板和存量卡片必须一起改，
     /// 只改一边的后果是模板占位符取不到值、复习界面一片空白。
     #[test]
     fn migration_localizes_legacy_english_fields() {
-        let dir = std::env::temp_dir().join(format!("tiku-mig-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testutil::TempDir::new("tiku-mig");
         let path = dir.join("tiku.db");
         let card_id;
         {
@@ -1972,13 +2877,13 @@ mod tests {
         assert_eq!(n, 1);
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// v6 → v7：选择题加「答案」、四类加「解析」、card 加 config 列。
     #[test]
     fn migration_adds_answer_analysis_and_config() {
-        let dir = std::env::temp_dir().join(format!("tiku-mig7-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testutil::TempDir::new("tiku-mig7");
         let path = dir.join("tiku.db");
         {
             let db = Db::open(&path).unwrap();
@@ -2031,7 +2936,7 @@ mod tests {
         assert!(has_config, "config 列应已加回");
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 
@@ -2071,7 +2976,7 @@ mod tests {
         assert_eq!(stats.new_cards, 1);
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn cloze_doc(gids: &[i64]) -> serde_json::Value {
@@ -2129,7 +3034,7 @@ mod tests {
         assert_eq!(live_gids(&conn, &id), vec![1, 3]);
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2155,7 +3060,7 @@ mod tests {
         assert_eq!(live_gids(&conn, &id), vec![-1], "非 cloze 类型只建 -1");
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2183,7 +3088,45 @@ mod tests {
         assert!(list_cards(&conn, None).unwrap().is_empty());
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_cards_include_children_and_deck_counts() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let nts = list_notetypes(&conn).unwrap();
+
+        let root = create_deck(&conn, "速算基础", None).unwrap();
+        let child = create_deck(&conn, "加减法", Some(&root.id)).unwrap();
+        let grand = create_deck(&conn, "基础知识", Some(&child.id)).unwrap();
+        let other = create_deck(&conn, "别的", None).unwrap();
+        create_card(&conn, &root.id, &nts[0].id, serde_json::json!({"Q": "root"}), vec![]).unwrap();
+        create_card(&conn, &grand.id, &nts[0].id, serde_json::json!({"Q": "grand"}), vec![]).unwrap();
+        create_card(&conn, &other.id, &nts[0].id, serde_json::json!({"Q": "other"}), vec![]).unwrap();
+
+        // 默认只取直属卡，父组选项会把整棵子树的卡都带出来
+        assert_eq!(list_cards(&conn, Some(&root.id)).unwrap().len(), 1);
+        let deep = list_cards_filtered(
+            &conn,
+            &CardFilter {
+                deck_id: Some(root.id.clone()),
+                include_children: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(deep.len(), 2);
+        assert!(deep.iter().all(|c| c.deck_id == root.id || c.deck_id == grand.id));
+
+        let decks = list_decks(&conn).unwrap();
+        let r = decks.iter().find(|d| d.id == root.id).unwrap();
+        assert_eq!((r.card_count, r.total_card_count), (1, 2));
+        let c = decks.iter().find(|d| d.id == child.id).unwrap();
+        assert_eq!((c.card_count, c.total_card_count), (0, 1));
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2218,7 +3161,61 @@ mod tests {
         assert_eq!(cards[0].id, dup);
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_card_notetype_keeps_review_unit() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let nts = list_notetypes(&conn).unwrap();
+        let qa = nts.iter().find(|n| n.r#type == "QA").unwrap();
+        let cloze = nts.iter().find(|n| n.r#type == "CLOZE").unwrap();
+        let deck = create_deck(&conn, "d", None).unwrap();
+        let id = create_card(
+            &conn,
+            &deck.id,
+            &qa.id,
+            serde_json::json!({"问题": "问", "答案": "答"}),
+            vec![],
+        )
+        .unwrap();
+
+        change_card_notetype(
+            &conn,
+            &id,
+            &cloze.id,
+            serde_json::json!({"内容": "问", "解析": "答"}),
+            vec![],
+            serde_json::json!({}),
+        )
+        .unwrap();
+
+        let card = list_cards(&conn, Some(&deck.id)).unwrap().remove(0);
+        assert_eq!(card.notetype_id, cloze.id);
+        assert_eq!(card.notetype_type, "CLOZE");
+        assert_eq!(card.fields["内容"], "问");
+        let units: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM review WHERE card_id = ?1 AND deleted = 0",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(units, 1, "换题型不该凭空多出复习单元");
+
+        assert!(change_card_notetype(
+            &conn,
+            &id,
+            "不存在的题型",
+            serde_json::json!({}),
+            vec![],
+            serde_json::json!({}),
+        )
+        .is_err());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2274,7 +3271,36 @@ mod tests {
         assert_eq!(order, vec![c, a, b], "改键后顺序应即刻生效");
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_triggers_bump_version_on_write_and_skip_explicit_version() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let nts = list_notetypes(&conn).unwrap();
+        let deck = create_deck(&conn, "时钟", None).unwrap();
+        let cid = create_card(&conn, &deck.id, &nts[0].id, serde_json::json!({"Q": "a"}), vec![]).unwrap();
+
+        let ver_of = |conn: &Connection, id: &str| -> i64 {
+            conn.query_row("SELECT sync_version FROM card WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+        };
+        let v1 = ver_of(&conn, &cid);
+        assert!(v1 > 0, "建卡后触发器应自动写入版本");
+
+        // 普通 UPDATE 会推进版本
+        conn.execute("UPDATE card SET fields = ?1 WHERE id = ?2", params![serde_json::json!({"Q": "b"}).to_string(), cid]).unwrap();
+        let v2 = ver_of(&conn, &cid);
+        assert!(v2 > v1, "普通写入应推进 lamport：{v1} -> {v2}");
+
+        // 合并远端时显式给版本：触发器不介入，写进去是多少就是多少
+        conn.execute("UPDATE card SET sync_version = 7, sync_device = 'remote01' WHERE id = ?1", params![cid]).unwrap();
+        assert_eq!(ver_of(&conn, &cid), 7, "显式版本应被保留");
+        let device: String = conn.query_row("SELECT sync_device FROM card WHERE id = ?1", params![cid], |r| r.get(0)).unwrap();
+        assert_eq!(device, "remote01");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2316,7 +3342,7 @@ mod tests {
         );
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2353,7 +3379,7 @@ mod tests {
         assert_eq!(keys, sorted, "排序键必须严格递增，界面顺序才不会乱");
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2391,7 +3417,7 @@ mod tests {
         }
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2405,7 +3431,7 @@ mod tests {
         conn.execute("UPDATE card SET deleted = 1 WHERE id = ?1", params![id]).unwrap();
         assert!(list_cards(&conn, Some(&deck.id)).unwrap().is_empty());
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2470,7 +3496,7 @@ mod tests {
         assert_eq!(list_trash(&conn).unwrap().decks.len(), 0);
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A-2 验收：写入「人工智能」，查询「智能」「人工」「能」均能命中。
@@ -2499,7 +3525,7 @@ mod tests {
         assert!(search_cards(&conn, "增长率").is_empty());
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 查询侧用 AND：两个词只命中同时包含它们的卡片，不是 OR。
@@ -2533,7 +3559,7 @@ mod tests {
         assert!(search_cards(&conn, "增长率 比重").is_empty());
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 索引与卡片写入同事务：改字段后旧索引失效，删卡后搜不到。
@@ -2578,7 +3604,7 @@ mod tests {
         assert!(search_cards(&conn, "年均").is_empty(), "删卡后仍可搜到");
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 卡组换父级得把整棵子树的 path / depth 一起搬，
@@ -2626,7 +3652,58 @@ mod tests {
         );
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 拖到某行上沿：插到它前面。可以借这个动作顺带提级 / 降级。
+    #[test]
+    fn reorder_deck_before_inserts_as_sibling() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+
+        let names = |conn: &Connection| -> Vec<String> {
+            list_decks(conn)
+                .unwrap()
+                .into_iter()
+                .map(|d| d.name)
+                .collect()
+        };
+
+        let a = create_deck(&conn, "A", None).unwrap();
+        let b = create_deck(&conn, "B", None).unwrap();
+        let c = create_deck(&conn, "C", None).unwrap();
+        assert_eq!(names(&conn), vec!["A", "B", "C"]);
+
+        // 末尾的 C 插到 A 前面：变成第一个
+        reorder_deck_before(&conn, &c.id, &a.id).unwrap();
+        assert_eq!(names(&conn), vec!["C", "A", "B"]);
+
+        // B 插到 A 前面
+        reorder_deck_before(&conn, &b.id, &a.id).unwrap();
+        assert_eq!(names(&conn), vec!["C", "B", "A"]);
+
+        // 子组插到别的根前面：既排序又提级，path/depth 一起改
+        let x = create_deck(&conn, "X", Some(&a.id)).unwrap();
+        reorder_deck_before(&conn, &x.id, &b.id).unwrap();
+        let decks = list_decks(&conn).unwrap();
+        let xd = decks.iter().find(|d| d.id == x.id).unwrap();
+        assert_eq!(xd.parent_id, None, "提级后 parent_id 应清空");
+        assert_eq!(xd.depth, 0);
+        assert_eq!(xd.path, format!("/{}/", x.id));
+        assert_eq!(names(&conn), vec!["C", "X", "B", "A"]);
+
+        // 插到自己子树里：成环，报错且不改库
+        let y = create_deck(&conn, "Y", Some(&a.id)).unwrap();
+        assert!(reorder_deck_before(&conn, &a.id, &y.id).is_err(), "允许成环了");
+        let decks = list_decks(&conn).unwrap();
+        assert_eq!(
+            decks.iter().find(|d| d.id == a.id).unwrap().depth,
+            0,
+            "失败的插入不该改库"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 批量移动 / 加标签 / 删除：整批一个事务，标签追加不覆盖、不重复。
@@ -2701,7 +3778,7 @@ mod tests {
         );
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     /// 折叠状态要落库：不是纯界面状态，换机器重装后应当跟着走。
     #[test]
@@ -2728,7 +3805,7 @@ mod tests {
         assert!(set_deck_collapsed(&conn, "no-such-deck", true).is_err());
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 标签：聚合计数、改名（撞名要合并）、删除（从所有卡上摘掉），
@@ -2763,8 +3840,10 @@ mod tests {
         let get = |name: &str| tags.iter().find(|t| t.tag == name).map(|t| t.count);
         assert_eq!(get("易错"), Some(2));
         assert_eq!(get("速算"), Some(1));
-        // 次数降序：易错(2) 在速算(1) 前面
-        assert_eq!(tags[0].tag, "易错");
+        // P1-9 起顺序由 tag.sort_key 决定（首次见到的顺序），不再按次数重排
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].tag, "速算");
+        assert_eq!(tags[1].tag, "易错");
 
         // 改名：速算 → 易错，两张卡的标签合并去重
         assert_eq!(rename_tag(&conn, "速算", "易错").unwrap(), 1);
@@ -2782,6 +3861,200 @@ mod tests {
         let _ = b;
 
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 标签目录：空标签能建、颜色可改、拖拽排序、贴标签自动补目录、删除后同名复活。
+    #[test]
+    fn tag_catalog_empty_color_reorder_and_revive() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = create_deck(&conn, "标签目录", None).unwrap();
+        let qa: String = conn
+            .query_row("SELECT id FROM notetype WHERE type = 'QA'", [], |r| r.get(0))
+            .unwrap();
+        let card = create_card(
+            &conn,
+            &deck.id,
+            &qa,
+            serde_json::json!({"问题": "题", "答案": "答"}),
+            vec![],
+        )
+        .unwrap();
+
+        // 空标签：卡片上一张都没贴，也要能在侧栏看到
+        let empty = create_tag(&conn, "待整理").unwrap();
+        assert_eq!(empty.count, 0);
+        assert_eq!(list_tags(&conn).unwrap().len(), 1);
+        assert_eq!(create_tag(&conn, "待整理").unwrap().id, empty.id, "同名要幂等");
+
+        // 颜色格式校验
+        assert!(set_tag_color(&conn, &empty.id, "#b8452f").unwrap());
+        assert!(set_tag_color(&conn, &empty.id, "red").is_err());
+        assert_eq!(list_tags(&conn).unwrap()[0].color, "#b8452f");
+
+        // 贴新标签自动补目录
+        add_tags(&conn, &[card.clone()], &["待整理".into(), "新专题".into()]).unwrap();
+        let tags = list_tags(&conn).unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags.iter().find(|t| t.tag == "待整理").unwrap().count, 1);
+        let fresh = tags.iter().find(|t| t.tag == "新专题").unwrap().clone();
+        assert_eq!(fresh.count, 1);
+
+        // 拖拽：把最后一个插到最前面
+        assert!(reorder_tag(&conn, &fresh.id, None, Some(&tags[0].id)).unwrap());
+        let after = list_tags(&conn).unwrap();
+        assert_eq!(after[0].id, fresh.id, "拖到首位没生效");
+
+        // 删除走墓碑；同名标签贴回来时复活同一行，颜色保留
+        set_tag_color(&conn, &fresh.id, "#123456").unwrap();
+        assert_eq!(delete_tag(&conn, "新专题").unwrap(), 1);
+        assert_eq!(list_tags(&conn).unwrap().len(), 1);
+        add_tags(&conn, &[card], &["新专题".into()]).unwrap();
+        let revived = list_tags(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.tag == "新专题")
+            .unwrap();
+        assert_eq!(revived.id, fresh.id);
+        assert_eq!(revived.color, "#123456");
+
+        // 批量删：两张卡各带不同标签，一次摘掉，卡片去重后只算 2 张
+        let b = create_card(
+            &conn,
+            &deck.id,
+            &qa,
+            serde_json::json!({"问题": "题2", "答案": "答2"}),
+            vec!["批量甲".into(), "批量乙".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            delete_tags(&conn, &["批量甲".into(), "批量乙".into()]).unwrap(),
+            1,
+            "同一张卡的两个标签只算一次改动"
+        );
+        assert!(list_cards(&conn, None)
+            .unwrap()
+            .iter()
+            .find(|c| c.id == b)
+            .unwrap()
+            .tags
+            .is_empty());
+        assert!(!list_tags(&conn)
+            .unwrap()
+            .iter()
+            .any(|t| t.tag == "批量甲" || t.tag == "批量乙"));
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v10 → v11：存量卡上的标签要按原界面顺序（次数降序）灌进新表。
+    #[test]
+    fn migrate_v10_tags_into_catalog() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let deck = create_deck(&conn, "迁移标签", None).unwrap();
+        let qa: String = conn
+            .query_row("SELECT id FROM notetype WHERE type = 'QA'", [], |r| r.get(0))
+            .unwrap();
+        for (name, tags) in [
+            ("甲", vec!["易错", "公式"]),
+            ("乙", vec!["易错"]),
+            ("丙", vec!["易错"]),
+        ] {
+            create_card(
+                &conn,
+                &deck.id,
+                &qa,
+                serde_json::json!({"问题": name, "答案": "答"}),
+                tags.into_iter().map(String::from).collect(),
+            )
+            .unwrap();
+        }
+
+        // 退回 v10 且没有 tag 表，再重跑迁移
+        conn.execute("DROP TABLE tag", []).unwrap();
+        conn.pragma_update(None, "user_version", 10).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            crate::guard::SCHEMA_VERSION
+        );
+        let tags = list_tags(&conn).unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].tag, "易错", "用得多的标签保持在前");
+        assert_eq!(tags[0].count, 3);
+        assert_eq!(tags[1].tag, "公式");
+        assert_eq!(tags[1].count, 1);
+
+        // 迁移中断重试也不能造出重复行
+        migrate(&conn).unwrap();
+        assert_eq!(list_tags(&conn).unwrap().len(), 2);
+        let mut fk = conn.prepare("PRAGMA foreign_key_check").unwrap();
+        assert!(fk.query([]).unwrap().next().unwrap().is_none(), "迁移后外键有孤儿行");
+        drop(fk);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v12 → v13：旧 CSV 导入留下的「选择题 / QA」要并回原生 CHOICE 题型。
+    #[test]
+    fn migrate_v13_merges_mislabeled_duplicate_notetype() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO notetype (id, name, type, fields, templates, created_at, updated_at)
+             VALUES ('dup-choice', '选择题', 'QA', ?1, ?2, ?3, ?3)",
+            params![
+                r#"[{"name":"题干","order":0},{"name":"选项","order":1},{"name":"答案","order":2},{"name":"解析","order":3}]"#,
+                r#"[{"name":"卡片 1","front":"{{题干}}","back":"{{选项}}"}]"#,
+                now + 1000,
+            ],
+        )
+        .unwrap();
+        let deck = create_deck(&conn, "旧导入", None).unwrap();
+        create_card(
+            &conn,
+            &deck.id,
+            "dup-choice",
+            serde_json::json!({"题干": "旧题", "选项": "A. 甲", "答案": "A", "解析": ""}),
+            vec![],
+        )
+        .unwrap();
+
+        // 模拟还没跑 v13 的旧库
+        conn.pragma_update(None, "user_version", 12).unwrap();
+        migrate(&conn).unwrap();
+
+        let choices: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, type FROM notetype WHERE deleted = 0 AND name = '选择题'")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(choices.len(), 1, "同名选择题应只剩一行");
+        assert_eq!(choices[0].1, "CHOICE", "类型应纠正回原生选择题");
+        assert_eq!(
+            choices[0].0, "00000000-0000-0000-0000-000000000003",
+            "应保留最早创建的内置选择题"
+        );
+
+        let card_nt: String = conn
+            .query_row("SELECT notetype_id FROM card WHERE deleted = 0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(card_nt, choices[0].0, "旧卡要挪到合并后的题型");
+
+        drop(conn);
+        drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2848,6 +4121,7 @@ mod tests {
                 tag: Some("公式推导".into()),
                 notetype_type: Some("NOTE".into()),
                 sort: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2861,7 +4135,7 @@ mod tests {
         assert!(none.is_empty());
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 列表排序：手排 / 创建时间 / 到期 / 错误次数。
@@ -2952,7 +4226,7 @@ mod tests {
         assert_eq!(ids("wrong"), vec![b.clone(), c.clone(), a.clone()]);
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 性能基线：造一批卡，逐项量耗时。手动跑，不进常规回归。
@@ -3103,7 +4377,7 @@ mod tests {
 
         println!();
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 限额不只看数字，还要说清「这个数字是谁定的」——设置弹窗要显示来源
@@ -3165,7 +4439,7 @@ mod tests {
         assert!(who.is_none());
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 拿真实库的**副本**跑一次 v9 迁移，核对数据一条不少。
@@ -3262,14 +4536,14 @@ mod tests {
         assert!(fallback.degraded, "降级成单字 AND 后必须告诉界面");
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// v8 → v9：`review` 主键从二元扩成三元，是「重建表 + 拷数据」的重活，
     /// 必须验证调度值原样搬过来、软删标记没被洗掉、外键还对得上。
     #[test]
     fn migration_v9_rebuilds_review_keeping_scheduling() {
-        let dir = std::env::temp_dir().join(format!("tiku-mig9-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testutil::TempDir::new("tiku-mig9");
         let path = dir.join("tiku.db");
         let card_id;
         {
@@ -3403,6 +4677,155 @@ mod tests {
         assert_eq!(idx, 3, "三条 review 索引都应存在");
 
         drop(conn);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 独立-20：大库性能基线。默认忽略，手动跑：
+    /// `cargo test --lib perf_baseline_10k -- --ignored --nocapture`
+    /// 数字抄进 docs/PERF.md 第三节，别凭感觉说「快了」。
+    #[test]
+    #[ignore]
+    fn perf_baseline_10k() {
+        use std::time::Instant;
+
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let nts = list_notetypes(&conn).unwrap();
+        let deck = create_deck(&conn, "基线", None).unwrap();
+        let nt = &nts[0];
+        let field_names: Vec<String> = nt
+            .fields
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|f| f.get("name").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        let f0 = field_names.first().cloned().unwrap_or_else(|| "问题".into());
+        let f1 = field_names.get(1).cloned().unwrap_or_else(|| "答案".into());
+        let now = now_ms();
+
+        // 造数：单事务 10000 张卡，每张带 review 行 + FTS 索引 + 标签，
+        // 与导入内核（insert_card_row）同一条写路径。
+        let t = Instant::now();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..10_000i64 {
+                let id = uuid::Uuid::new_v4().to_string();
+                let mut m = serde_json::Map::new();
+                m.insert(
+                    f0.clone(),
+                    serde_json::json!({
+                        "type": "doc",
+                        "content": [{
+                            "type": "paragraph",
+                            "content": [{
+                                "type": "text",
+                                "text": format!("基线卡第 {i} 题，比重计算 $\\dfrac{{A}}{{B}}$")
+                            }]
+                        }]
+                    }),
+                );
+                m.insert(
+                    f1.clone(),
+                    serde_json::json!({
+                        "type": "doc",
+                        "content": [{
+                            "type": "paragraph",
+                            "content": [{"type": "text", "text": format!("答案 {i}")}]
+                        }]
+                    }),
+                );
+                let fields = serde_json::Value::Object(m);
+                let tags = vec!["基线".to_string()];
+                // insert_card_row 自带：标签目录、review 单元、FTS 索引——与真实建卡同一写路径
+                insert_card_row(&tx, &id, &deck.id, &nt.id, &fields, &tags, &serde_json::json!({}), now)
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        println!("[造数] 10000 卡（review 行 + FTS 索引）：{:?}", t.elapsed());
+
+        // 读路径基线
+        let t = Instant::now();
+        let cards = list_cards(&conn, Some(&deck.id)).unwrap();
+        println!("[list_cards] {} 张：{:?}", cards.len(), t.elapsed());
+
+        let t = Instant::now();
+        let res = crate::search::search(&conn, "基线", &CardFilter::default(), 200).unwrap();
+        println!(
+            "[search_cards] 命中 {} 条（degraded={}）：{:?}",
+            res.cards.len(),
+            res.degraded,
+            t.elapsed()
+        );
+
+        let t = Instant::now();
+        let q = crate::review::build_queue(&conn, Some(&deck.id), crate::review::QueueMode::Mixed).unwrap();
+        println!("[build_queue] 混合队列 {} 项：{:?}", q.len(), t.elapsed());
+
+        let t = Instant::now();
+        let bk = crate::backup::backup_now(&conn, &dir.join("bk"), false, 3).unwrap();
+        let bk_kb = std::fs::metadata(std::path::Path::new(&bk.entry.path).join("tiku.db"))
+            .map(|m| m.len() / 1024)
+            .unwrap_or(0);
+        println!("[backup] VACUUM INTO（{bk_kb} KB）：{:?}", t.elapsed());
+
+        let t = Instant::now();
+        let opt = crate::backup::ExportOptions {
+            deck_id: None,
+            card_ids: None,
+            types: Vec::new(),
+            tags: Vec::new(),
+            include_tags: true,
+            include_progress: true,
+            rich_text: true,
+            include_analysis: true,
+            include_subdecks: false,
+            answer: "split".into(),
+            choice_order: "keep".into(),
+        };
+        let ex = crate::backup::export_json(&conn, &dir.join("out.json"), &opt).unwrap();
+        println!("[export_json] {} 行（{} KB）：{:?}", ex.rows, ex.bytes / 1024, t.elapsed());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 模板编辑器只允许改正反面：增删模板会动到 review 主键里的 template_ord，
+    /// 改名会让存量卡片对不上，两条路都必须在写库前拦住。
+    #[test]
+    fn update_templates_only_edits_existing() {
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+        let qa = list_notetypes(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.r#type == "QA")
+            .unwrap();
+
+        let mut tpl = qa.templates.clone();
+        tpl[0]["front"] = serde_json::json!("新正面：{{问题}}");
+        tpl[0]["back"] = serde_json::json!("新背面：{{答案}}");
+        update_notetype_templates(&conn, &qa.id, &tpl).unwrap();
+        let after = list_notetypes(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == qa.id)
+            .unwrap();
+        assert_eq!(after.templates[0]["front"], "新正面：{{问题}}");
+        assert_eq!(after.templates[0]["back"], "新背面：{{答案}}");
+        assert_eq!(after.templates[0]["name"], qa.templates[0]["name"]);
+
+        let mut added = tpl.clone();
+        added.as_array_mut().unwrap().push(tpl[0].clone());
+        assert!(update_notetype_templates(&conn, &qa.id, &added).is_err());
+
+        let mut renamed = tpl.clone();
+        renamed[0]["name"] = serde_json::json!("改名了");
+        assert!(update_notetype_templates(&conn, &qa.id, &renamed).is_err());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

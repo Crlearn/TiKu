@@ -152,7 +152,8 @@ mod tests {
     fn temp_db() -> (Db, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("tiku-consol-{}", uuid::Uuid::new_v4()));
         let path = dir.join("tiku.db");
-        let db = Db::open(&path).expect("open db");
+        let mut db = Db::open(&path).expect("open db");
+        db.2 = Some(dir.clone());
         (db, dir)
     }
 

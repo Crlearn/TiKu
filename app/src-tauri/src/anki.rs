@@ -1041,10 +1041,8 @@ mod tests {
         b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00,
     ];
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tiku-{tag}-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(tag: &str) -> crate::testutil::TempDir {
+        crate::testutil::TempDir::new(&format!("tiku-{tag}"))
     }
 
     fn write_zip(out: &Path, files: &[(String, Vec<u8>)]) {
@@ -1230,7 +1228,7 @@ mod tests {
         assert!(media_files(&media).is_empty());
 
         drop(conn);
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1285,7 +1283,7 @@ mod tests {
         assert_eq!(media_files(&media).len(), before);
 
         drop(conn);
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 正反向卡：一个模型两个模板，导入后应该是两张卡、两条复习单元，
@@ -1381,7 +1379,7 @@ mod tests {
         assert_ne!(fwd.front, rev.front, "正反向的正面不能一样");
 
         drop(conn);
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1409,7 +1407,7 @@ mod tests {
         assert!(raw.contains("［缺图：pic.png］"), "{raw}");
 
         drop(conn);
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1445,7 +1443,7 @@ mod tests {
         assert!(tpl.contains("{{cloze:Text}}"), "{tpl}");
 
         drop(conn);
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1470,7 +1468,7 @@ mod tests {
         assert_eq!(count(&conn, "SELECT count(*) FROM card"), 0);
 
         drop(conn);
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1512,7 +1510,7 @@ mod tests {
         assert!(!err.contains("旧版 Anki"), "{err}");
 
         drop(conn);
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1531,6 +1529,6 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.contains("旧版 Anki"), "{err}");
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// 与 `db::migrate` 的最高版本保持一致；加迁移必须同步改这里。
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 14;
 
 /// 迁移前快照保留几份（按时间倒序，超出即删）。
 const KEEP_SNAPSHOTS: usize = 3;
@@ -284,8 +284,8 @@ mod tests {
     use crate::db::Db;
     use rusqlite::params;
 
-    fn temp_path() -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("tiku-guard-{}", uuid::Uuid::new_v4()));
+    fn temp_path() -> (PathBuf, crate::testutil::TempDir) {
+        let dir = crate::testutil::TempDir::new("tiku-guard");
         let path = dir.join("tiku.db");
         (path, dir)
     }

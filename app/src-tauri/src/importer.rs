@@ -26,7 +26,7 @@ use std::fs;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -208,13 +208,30 @@ pub struct Plan {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// 报告里的一行明细。`status` 只有两种：新增 / 重复跳过——
+/// 真正失败会整批回滚，根本不会走到出报告这一步。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportItem {
+    /// 源文件里的顺序，从 1 起
+    pub seq: usize,
+    pub status: String,
+    /// 「父 / 子」形式的卡组路径
+    pub deck: String,
+    /// 首字段纯文本预览，截断到 60 字
+    pub preview: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
     pub cards_added: usize,
     pub cards_skipped: usize,
     pub decks_created: usize,
     pub notetypes_created: usize,
+    /// 逐条结果，供导出 txt 用；界面上只显示汇总
+    pub items: Vec<ReportItem>,
     /// 卡片引用了、但媒体目录里没有的图片（导进去会缺图）
     pub missing_media: Vec<String>,
     /// 这次实际落盘的新媒体文件数 / 复用本地同内容文件数
@@ -280,6 +297,28 @@ fn is_virtual(id: &str) -> bool {
 /// 不按字段顺序拼：题型字段顺序在不同版本可能不同，按 key 排序后
 /// 「本地卡」与「导入卡」算出来才永远一致。也不含题型名——同一段内容
 /// 换了题型还是同一段内容，重复就该认出来。
+/// 报告明细用的首字段预览，最多 60 字。
+fn preview_text(fields: &Value) -> String {
+    let mut s = fields
+        .as_object()
+        .and_then(|m| {
+            m.values().find_map(|v| {
+                let t = content::to_plain(v);
+                let t = t.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            })
+        })
+        .unwrap_or_default();
+    if s.chars().count() > 60 {
+        s = format!("{}…", s.chars().take(60).collect::<String>());
+    }
+    s
+}
+
 fn fingerprint(deck_label: &str, fields: &Value) -> String {
     let mut items: Vec<(String, String)> = match fields.as_object() {
         Some(map) => map
@@ -466,6 +505,7 @@ struct Merger<'a> {
     created_notes: usize,
     added: usize,
     skipped: usize,
+    items: Vec<ReportItem>,
     missing_media: HashSet<String>,
 }
 
@@ -588,6 +628,7 @@ impl<'a> Merger<'a> {
             created_notes: 0,
             added: 0,
             skipped: 0,
+            items: Vec::new(),
             missing_media: HashSet::new(),
         })
     }
@@ -812,6 +853,13 @@ impl<'a> Merger<'a> {
             if !self.opt.keep_duplicates {
                 self.skipped += 1;
                 slot.1 += 1;
+                self.items.push(ReportItem {
+                    seq: self.plan.cards_new + self.plan.cards_duplicate,
+                    status: "skipped".into(),
+                    deck: label.clone(),
+                    preview: preview_text(&raw_fields),
+                    reason: "与库里已有卡片内容重复".into(),
+                });
                 return Ok(());
             }
         }
@@ -872,6 +920,13 @@ impl<'a> Merger<'a> {
         )
         .map_err(|e| format!("写入卡片失败：{e}"))?;
         self.added += 1;
+        self.items.push(ReportItem {
+            seq: self.plan.cards_new + self.plan.cards_duplicate,
+            status: "added".into(),
+            deck: label.clone(),
+            preview: preview_text(&raw_fields),
+            reason: String::new(),
+        });
         Ok(())
     }
 
@@ -908,6 +963,7 @@ impl<'a> Merger<'a> {
                 cards_skipped: self.skipped,
                 decks_created: self.created_decks,
                 notetypes_created: self.created_notes,
+                items: self.items,
                 missing_media,
                 // 媒体统计只有带媒体的来源（`.apkg`）知道，由那一层回填
                 media_added: 0,
@@ -922,6 +978,74 @@ impl<'a> Merger<'a> {
 pub struct Outcome {
     pub plan: Plan,
     pub report: Report,
+}
+
+/// 把导入结果拍成给人看的 txt。失败不在这里出现——任一条失败整批回滚，
+/// 根本走不到出报告这一步；写明这点免得用户以为漏记了。
+pub fn report_text(report: &Report, source: &str, stamp: &str) -> String {
+    let mut lines = vec![
+        "TiKu 导入报告".to_string(),
+        String::new(),
+        format!("来源文件：{source}"),
+        format!("导入时间：{stamp}"),
+        String::new(),
+        "汇总".to_string(),
+        format!("  新增卡片：{}", report.cards_added),
+        format!("  重复跳过：{}", report.cards_skipped),
+        format!("  新建卡组：{}", report.decks_created),
+        format!("  新建题型：{}", report.notetypes_created),
+        format!("  失败：0（任一条失败整批回滚，不会产生半份报告）"),
+    ];
+
+    if !report.items.is_empty() {
+        lines.push(String::new());
+        lines.push("明细".to_string());
+        for item in &report.items {
+            let action = match item.status.as_str() {
+                "added" => "新增",
+                "skipped" => "跳过",
+                other => other,
+            };
+            let deck = if item.deck.is_empty() {
+                "".to_string()
+            } else {
+                format!("[{}] ", item.deck)
+            };
+            let preview = if item.preview.is_empty() {
+                "(空)".to_string()
+            } else {
+                item.preview.clone()
+            };
+            let reason = if item.reason.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", item.reason)
+            };
+            lines.push(format!(
+                "  {}. {}{}{}{}",
+                item.seq, action, deck, preview, reason
+            ));
+        }
+    }
+
+    if !report.missing_media.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("缺图 {} 张（卡片已导入，图片需要另外补）", report.missing_media.len()));
+        for id in &report.missing_media {
+            lines.push(format!("  - {id}"));
+        }
+    }
+
+    if report.media_added > 0 || report.media_reused > 0 {
+        lines.push(String::new());
+        lines.push(format!(
+            "媒体：新增 {} 张，复用本地已有 {} 张",
+            report.media_added, report.media_reused
+        ));
+    }
+
+    lines.push(String::new());
+    lines.join("\r\n")
 }
 
 /// 预检：不写库，只算「会发生什么」。界面据此弹确认框。
@@ -1026,7 +1150,8 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let db = Db::open(&dir.join("tiku.db")).expect("open db");
+        let mut db = Db::open(&dir.join("tiku.db")).expect("open db");
+        db.2 = Some(dir.clone());
         (db, dir)
     }
 
@@ -1330,5 +1455,42 @@ mod tests {
 
         drop(conn);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn report_text_lists_every_card_and_explains_failure() {
+        let report = Report {
+            cards_added: 1,
+            cards_skipped: 1,
+            decks_created: 1,
+            notetypes_created: 0,
+            items: vec![
+                ReportItem {
+                    seq: 1,
+                    status: "added".into(),
+                    deck: "资料分析".into(),
+                    preview: "1+1 等于几".into(),
+                    reason: String::new(),
+                },
+                ReportItem {
+                    seq: 2,
+                    status: "skipped".into(),
+                    deck: "资料分析".into(),
+                    preview: "1+1 等于几".into(),
+                    reason: "与库里已有卡片内容重复".into(),
+                },
+            ],
+            missing_media: vec!["abc123".into()],
+            media_added: 0,
+            media_reused: 0,
+        };
+        let text = report_text(&report, "cards.csv", "20261204-170000");
+        assert!(text.contains("来源文件：cards.csv"));
+        assert!(text.contains("新增卡片：1"));
+        assert!(text.contains("重复跳过：1"));
+        assert!(text.contains("1. 新增[资料分析] 1+1 等于几"));
+        assert!(text.contains("2. 跳过[资料分析] 1+1 等于几 — 与库里已有卡片内容重复"));
+        assert!(text.contains("缺图 1 张"));
+        assert!(text.contains("失败：0"));
     }
 }

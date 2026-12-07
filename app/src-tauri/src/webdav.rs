@@ -601,7 +601,7 @@ mod tests {
 
     #[test]
     fn zip_dir_packs_nested_files_without_top_folder() {
-        let root = std::env::temp_dir().join(format!("tiku-zip-{}", uuid::Uuid::new_v4()));
+        let root = crate::testutil::TempDir::new("tiku-zip");
         fs::create_dir_all(root.join("media")).unwrap();
         fs::write(root.join("tiku.db"), b"SQLite format 3\0").unwrap();
         fs::write(root.join("media").join("a.png"), b"png").unwrap();

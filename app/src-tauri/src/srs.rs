@@ -20,6 +20,10 @@ pub const FIRST_OTHER_INTERVAL: f64 = 1.0;
 pub const HARD_MULTIPLIER: f64 = 1.3;
 /// 重来档的 ease 惩罚
 pub const AGAIN_EASE_PENALTY: f64 = 0.2;
+/// 日内学习步骤（分钟）。处于 learning / relearning 的单元按这两档重排，
+/// 走到最后一步后封顶，避免一直答「模糊」时永远等下去。
+pub const LEARNING_STEPS_MIN: &[i64] = &[1, 10];
+pub const RELEARNING_STEPS_MIN: &[i64] = &[1, 10];
 
 /// 三档评分
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +137,57 @@ pub fn apply(st: &Sched, rating: Rating) -> Sched {
 /// 区间转成整天的调度天数（至少 1 天）
 pub fn interval_days(interval: f64) -> i64 {
     interval.round().max(1.0) as i64
+}
+
+/// 是否处于日内学习（含答错后的重学）。这两个状态都要走分钟级步骤。
+pub fn is_learning(state: &str) -> bool {
+    state == "learning" || state == "relearning"
+}
+
+/// 当前走到第几步（0 起）。`relearning` 被「重来」重置成 repetitions = 0，
+/// `learning` 由新卡首次「模糊」进入时 repetitions 已经是 1，两者起点不同。
+pub fn step_index(state: &str, repetitions: i64) -> Option<usize> {
+    if !is_learning(state) {
+        return None;
+    }
+    let steps = if state == "relearning" {
+        RELEARNING_STEPS_MIN
+    } else {
+        LEARNING_STEPS_MIN
+    };
+    let raw = if state == "relearning" {
+        repetitions.max(0)
+    } else {
+        (repetitions - 1).max(0)
+    };
+    Some((raw as usize).min(steps.len() - 1))
+}
+
+/// 该走的分钟数；长期状态返回 None。
+pub fn step_minutes(state: &str, repetitions: i64) -> Option<i64> {
+    let idx = step_index(state, repetitions)?;
+    Some(if state == "relearning" {
+        RELEARNING_STEPS_MIN[idx]
+    } else {
+        LEARNING_STEPS_MIN[idx]
+    })
+}
+
+/// 到期时刻（毫秒）。学习步骤按分钟推进；长期间隔从「现在」起算整天，
+/// 不再落到当天零点——否则 1 分钟的步长会被压回当日，队列里反复冒出来。
+pub fn due_at(state: &str, repetitions: i64, interval: f64, now: i64) -> i64 {
+    match step_minutes(state, repetitions) {
+        Some(min) => now + min * 60_000,
+        None => now + interval_days(interval) as i64 * 86_400_000,
+    }
+}
+
+/// 给界面用的「下次间隔」文案：学习步骤显示分钟，长期间隔显示天/月/年。
+pub fn due_label(state: &str, repetitions: i64, interval: f64) -> String {
+    match step_minutes(state, repetitions) {
+        Some(min) => format!("{min} 分钟"),
+        None => interval_label(interval),
+    }
 }
 
 /// 给界面用的间隔文案：1 天 / 2.5 天 / 1 年 2 个月
@@ -284,5 +339,38 @@ mod tests {
         assert_eq!(interval_label(30.0), "1 个月");
         assert_eq!(interval_label(45.0), "1 个月 15 天");
         assert_eq!(interval_label(365.0), "1 年");
+    }
+
+    #[test]
+    fn learning_steps_advance_then_cap() {
+        // learning 从首次「模糊」的 reps=1 起算
+        assert_eq!(step_minutes("learning", 1), Some(1));
+        assert_eq!(step_minutes("learning", 2), Some(10));
+        assert_eq!(step_minutes("learning", 9), Some(10), "最后一步封顶");
+        // relearning 被「重来」重置到 reps=0
+        assert_eq!(step_minutes("relearning", 0), Some(1));
+        assert_eq!(step_minutes("relearning", 1), Some(10));
+        assert_eq!(step_minutes("relearning", 4), Some(10));
+        // 长期状态不走分钟
+        assert_eq!(step_minutes("new", 0), None);
+        assert_eq!(step_minutes("review", 3), None);
+    }
+
+    #[test]
+    fn due_at_is_exact_and_never_at_midnight() {
+        let now = 1_700_000_000_000i64;
+        assert_eq!(due_at("relearning", 0, 1.0, now), now + 60_000);
+        assert_eq!(due_at("learning", 2, 1.0, now), now + 600_000);
+        assert_eq!(due_at("review", 3, 4.0, now), now + 4 * 86_400_000);
+        // 长期到期不再是当天零点（除非恰好在零点评分）
+        assert_ne!(due_at("review", 1, 1.0, now) % 86_400_000, 0);
+    }
+
+    #[test]
+    fn due_label_shows_minutes_only_while_learning() {
+        assert_eq!(due_label("relearning", 0, 1.0), "1 分钟");
+        assert_eq!(due_label("learning", 2, 1.0), "10 分钟");
+        assert_eq!(due_label("review", 1, 4.0), "4 天");
+        assert_eq!(due_label("new", 0, 4.0), "4 天");
     }
 }

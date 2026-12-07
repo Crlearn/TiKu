@@ -11,7 +11,7 @@
 
 use crate::db::{CardFilter, CardSummary};
 use jieba_rs::Jieba;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -269,6 +269,8 @@ fn run_match(
            AND (?2 IS NULL OR c.deck_id = ?2)
            AND (?3 IS NULL OR n.type = ?3)
            AND (?4 IS NULL OR EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value = ?4))
+           AND (?6 = 0 OR EXISTS (SELECT 1 FROM review r WHERE r.card_id = c.id AND r.deleted = 0 AND r.wrong_count > 0))
+           AND (?7 = 0 OR EXISTS (SELECT 1 FROM review r WHERE r.card_id = c.id AND r.deleted = 0 AND r.suspended = 1))
          ORDER BY h.score, c.sort_key
          LIMIT ?5",
         crate::db::CARD_SELECT_COLUMNS
@@ -280,6 +282,41 @@ fn run_match(
             filter.deck_id.as_deref(),
             filter.notetype_type.as_deref(),
             filter.tag.as_deref(),
+            limit,
+            filter.wrong_only as i64,
+            filter.suspended_only as i64
+        ],
+        crate::db::map_card_row,
+    )?;
+    rows.collect()
+}
+
+/// 只有高级指令、没有全文词时：按筛选条件列卡，不碰 FTS。
+fn run_filter_only(
+    conn: &Connection,
+    filter: &CardFilter,
+    limit: i64,
+) -> rusqlite::Result<Vec<CardSummary>> {
+    let sql = format!(
+        "SELECT {}
+         FROM card c JOIN notetype n ON n.id = c.notetype_id
+         WHERE c.deleted = 0
+           AND (?1 IS NULL OR c.deck_id = ?1)
+           AND (?2 IS NULL OR n.type = ?2)
+           AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value = ?3))
+           AND (?4 = 0 OR EXISTS (SELECT 1 FROM review r WHERE r.card_id = c.id AND r.deleted = 0 AND r.wrong_count > 0))
+           AND (?5 = 0 OR EXISTS (SELECT 1 FROM review r WHERE r.card_id = c.id AND r.deleted = 0 AND r.suspended = 1))
+         ORDER BY c.sort_key LIMIT ?6",
+        crate::db::CARD_SELECT_COLUMNS
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![
+            filter.deck_id.as_deref(),
+            filter.notetype_type.as_deref(),
+            filter.tag.as_deref(),
+            filter.wrong_only as i64,
+            filter.suspended_only as i64,
             limit
         ],
         crate::db::map_card_row,
@@ -291,18 +328,77 @@ fn run_match(
 ///
 /// 一并返回**实际用上的 token**：界面拿它做命中高亮，
 /// 前端没有 jieba，自己按空格切词跟索引对不上（「增长率」会被切错）。
+/// 高级语法（P2-19）：`tag:名字` / `deck:名字` / `type:QA|CLOZE|CHOICE|NOTE|KNOWLEDGE` /
+/// `is:wrong` / `is:suspended`。命中这些指令的行会从查询里剥掉，
+/// 剩下的才交给 FTS；多条同类指令按 AND 合并不可能（CardFilter 只有一个槽），
+/// 后写的覆盖先写的——界面上有对应的筛选下拉，没必要在这重复。
+fn parse_directives(
+    conn: &Connection,
+    query: &str,
+    base: &CardFilter,
+) -> rusqlite::Result<(String, CardFilter, Vec<String>)> {
+    let mut f = base.clone();
+    let mut rest = Vec::new();
+    let mut notes = Vec::new();
+    for word in query.split_whitespace() {
+        let lower = word.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("tag:") {
+            if !v.is_empty() {
+                f.tag = Some(v.to_string());
+            }
+        } else if let Some(v) = lower.strip_prefix("type:") {
+            let up = v.to_ascii_uppercase();
+            if ["QA", "CLOZE", "CHOICE", "NOTE", "KNOWLEDGE"].contains(&up.as_str()) {
+                f.notetype_type = Some(up);
+            } else {
+                notes.push(format!("不认识的题型：{v}"));
+            }
+        } else if let Some(v) = lower.strip_prefix("deck:") {
+            if !v.is_empty() {
+                // 卡组名 → id。同名取第一个，跟侧栏点选的语义一致。
+                let id: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM deck WHERE name = ?1 AND deleted = 0 ORDER BY path LIMIT 1",
+                        params![v],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match id {
+                    Some(id) => f.deck_id = Some(id),
+                    None => notes.push(format!("没有叫「{v}」的卡组")),
+                }
+            }
+        } else if lower == "is:wrong" {
+            f.wrong_only = true;
+        } else if lower == "is:suspended" {
+            f.suspended_only = true;
+        } else {
+            rest.push(word.to_string());
+        }
+    }
+    Ok((rest.join(" "), f, notes))
+}
+
 pub fn search(
     conn: &Connection,
     query: &str,
     filter: &CardFilter,
     limit: i64,
 ) -> rusqlite::Result<SearchResult> {
-    let tokens = query_tokens(query);
+    let (query, filter, _notes) = parse_directives(conn, query, filter)?;
+    let tokens = query_tokens(&query);
     if tokens.is_empty() {
+        // 只有 tag:/deck:/is: 这类指令、没有全文词：按筛选条件列卡，
+        // 用 MATCH '*' 会让 FTS 把每张卡都算成命中，这里走专门的分支。
+        if filter.tag.is_some() || filter.deck_id.is_some() || filter.notetype_type.is_some()
+            || filter.wrong_only || filter.suspended_only {
+            let cards = run_filter_only(conn, &filter, limit)?;
+            return Ok(SearchResult { cards, tokens: Vec::new(), degraded: false });
+        }
         return Ok(SearchResult::default());
     }
 
-    let hits = run_match(conn, &fts_expr(&tokens), filter, limit)?;
+    let hits = run_match(conn, &fts_expr(&tokens), &filter, limit)?;
     if !hits.is_empty() {
         return Ok(SearchResult {
             cards: hits,
@@ -321,7 +417,7 @@ pub fn search(
             degraded: false,
         });
     }
-    let hits = run_match(conn, &fts_expr(&chars), filter, limit)?;
+    let hits = run_match(conn, &fts_expr(&chars), &filter, limit)?;
     Ok(SearchResult {
         cards: hits,
         // 降级命中是按单字算的，高亮也得按单字，否则一片都不亮
@@ -400,5 +496,48 @@ mod tests {
     fn fts_expr_escapes_quotes() {
         let expr = fts_expr(&["a\"b".to_string(), "c".to_string()]);
         assert_eq!(expr, "\"a\"\"b\" \"c\"");
+    }
+
+    #[test]
+    fn directives_are_stripped_and_applied() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE deck (id TEXT PRIMARY KEY, name TEXT, parent_id TEXT, path TEXT,
+                                depth INTEGER, sort_key TEXT, daily_new_limit INTEGER,
+                                daily_review_limit INTEGER, collapsed INTEGER DEFAULT 0,
+                                created_at INTEGER, updated_at INTEGER, sync_version INTEGER DEFAULT 0,
+                                sync_device TEXT DEFAULT '', deleted INTEGER DEFAULT 0);
+             INSERT INTO deck (id, name, path, sort_key, created_at, updated_at)
+                      VALUES ('d1','资料分析','/d1/','a',0,0);",
+        )
+        .unwrap();
+        let (rest, f, notes) =
+            parse_directives(&conn, "tag:易错 deck:资料分析 type:qa is:wrong 增长率", &CardFilter::default())
+                .unwrap();
+        assert_eq!(rest, "增长率");
+        assert_eq!(f.tag.as_deref(), Some("易错"));
+        assert_eq!(f.deck_id.as_deref(), Some("d1"));
+        assert_eq!(f.notetype_type.as_deref(), Some("QA"));
+        assert!(f.wrong_only);
+        assert!(!f.suspended_only);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn unknown_deck_is_reported_not_silently_dropped() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE deck (id TEXT PRIMARY KEY, name TEXT, parent_id TEXT, path TEXT,
+                                depth INTEGER, sort_key TEXT, daily_new_limit INTEGER,
+                                daily_review_limit INTEGER, collapsed INTEGER DEFAULT 0,
+                                created_at INTEGER, updated_at INTEGER, sync_version INTEGER DEFAULT 0,
+                                sync_device TEXT DEFAULT '', deleted INTEGER DEFAULT 0);",
+        )
+        .unwrap();
+        let (rest, f, notes) = parse_directives(&conn, "deck:不存在 is:suspended 词", &CardFilter::default()).unwrap();
+        assert_eq!(rest, "词");
+        assert_eq!(f.deck_id, None);
+        assert!(f.suspended_only);
+        assert!(notes.iter().any(|n| n.contains("没有叫")));
     }
 }
