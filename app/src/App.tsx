@@ -1756,6 +1756,7 @@ export default function App() {
         open={modalOpen}
         notetypes={notetypes}
         deckName={deckName}
+        tags={tags}
         editing={editingCard}
         onClose={closeCardModal}
         onSubmit={handleSubmitCard}

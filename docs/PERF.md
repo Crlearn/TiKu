@@ -76,10 +76,45 @@ while ($true) {
 顺带一条防回归：现在 `invoke("save_media", { data })` 会被后端直接拒绝并返回
 「只收原始字节」——脚本第一步就查这个，报错说明跑的是旧二进制，后面的数字都不算数。
 
-## 四. 这条基线没覆盖什么
+## 四. 大库基线（2026-12-04，release）
 
-- 大库（上万张卡）下 `list_cards` / `search_cards` / `build_queue` 的耗时。
-  要测得先造量级正确的数据，另开一轮。
+独立-20。数据由测试自己造：10000 张卡，一半问答一半填空，每张都带 `review` 单元、
+FTS 索引与标签；填空卡正文里有公式和两组 cloze。造数与真实建卡走同一条
+`insert_card_row`，不是裸 INSERT。
+
+```
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1 \
+  cargo test --release --lib perf_baseline_10k -- --ignored --nocapture
+```
+
+环境：Windows 11、Rust release（`--release`）、本机 D 盘；不是 dev 构建。
+数字取两次运行里较稳定的一次。
+
+| 操作 | 数据量 | 耗时 |
+|---|---|---|
+| 造数（单事务） | 10000 卡 + review + FTS | 11.6 s（约 1.16 ms/卡） |
+| `list_cards` 全库 | 10000 张（含全部字段） | 101~105 ms |
+| `search_cards` | 命中 200 条，未降级 | 27~28 ms |
+| `build_queue` 混合队列 | 20 项 | 95~97 ms |
+| `backup_now`（VACUUM INTO） | 11984 KB 快照 | 72~76 ms |
+| `export_json` 全库 | 10000 行 / 16442 KB | 679~722 ms |
+
+进程峰值 WorkingSet：**378 MB**（100 ms 采样，覆盖造数、全量列表、搜索、队列、
+备份与导出整轮；不是单项峰值）。峰值主要在造数与导出 JSON 的序列化上，
+日常「打开界面 + 翻列表」远低于这个数。
+
+看数字的结论：
+
+- `list_cards` 的全量返回在万张时约 100 ms，但真正的成本在前端一次渲染上万个
+  DOM——P2-18 的分页（先 200 行、滚到底再加）就是为此加的，不是后端慢。
+- 搜索走 FTS，27 ms 已经包含去重与摘要拼装；万张卡不是瓶颈。
+- `build_queue` 约 95 ms，其中包含到期判定与限额过滤；复习页每次进入只调一次，
+  可以接受。
+- 备份 75 ms / 12 MB，导出 0.7 s / 16 MB，都是秒级以内，不需要额外优化。
+- 造数 11.6 s 是测试专用的一次性成本（10000 次建卡 + 索引），不代表用户路径。
+
+## 五. 这条基线没覆盖什么
+
 - `render_formula_png`（MathJax SVG → resvg → PNG）的耗时，公式卡多了才成为瓶颈。
-- 备份/导出（`backup_now` / `export_json`）在几十 MB 库上的时间与内存。
-- release 构建的对照数。
+- 带大量媒体（几十 MB 图片）时的备份/导出耗时与内存；上面这轮库里没有图片。
+- dev 构建的对照数（本节只记了 release）。

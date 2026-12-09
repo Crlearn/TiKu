@@ -91,7 +91,7 @@ export function BackupModal({
   const [resolved, setResolved] = useState("");
   const [backups, setBackups] = useState<BackupEntry[]>([]);
   const [syncDirs, setSyncDirs] = useState<SyncDir[]>([]);
-  const [busy, setBusy] = useState<"" | "backup" | "csv" | "json" | "apkg" | "restore">("");
+  const [busy, setBusy] = useState<"" | "backup" | "csv" | "json" | "apkg" | "restore" | "verify">("");
   const [notice, setNotice] = useState<Notice>(null);
   /** 点了「恢复」正在等二次确认的那一份备份 */
   const [confirmPath, setConfirmPath] = useState<string | null>(null);
@@ -728,7 +728,7 @@ export function BackupModal({
       const chosen = await openFileDialog({
         multiple: false,
         filters: [
-          { name: "题库导出 / Anki 牌组", extensions: ["json", "apkg"] },
+          { name: "题库导出 / Anki 牌组 / 制卡稿", extensions: ["json", "apkg", "md", "zip"] },
           { name: "所有文件", extensions: ["*"] },
         ],
       });
@@ -811,6 +811,23 @@ export function BackupModal({
    * 后端会先给当前库做一份 `恢复前-…` 快照再覆盖，所以这里只需要二次确认，
    * 不用再做「要不要先备份」的询问——那一步是强制的。
    */
+  const runVerify = useCallback(
+    async (name: string) => {
+      setBusy("verify");
+      setNotice(null);
+      try {
+        await api.verifyBackup(dir, name);
+        await refresh(dir);
+        setNotice({ kind: "ok", text: `${name} 完整性校验通过` });
+      } catch (e) {
+        setNotice({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+      } finally {
+        setBusy("");
+      }
+    },
+    [dir, refresh],
+  );
+
   const runRestore = useCallback(
     async (path: string) => {
       if (busy) return;
@@ -1005,6 +1022,21 @@ export function BackupModal({
                       </span>
                     ) : (
                       <span className="ml-auto flex shrink-0 items-center gap-2">
+                        {b.verified ? (
+                          <span className="text-[10px] text-ink-faint" title="快照写完做过完整性校验">
+                            已校验
+                          </span>
+                        ) : (
+                          <button
+                            data-backup-verify={b.name}
+                            onClick={() => void runVerify(b.name)}
+                            disabled={busy !== ""}
+                            className="text-[10px] text-ink-faint transition hover:text-accent disabled:opacity-40"
+                            title="这份备份还没验过，点此检查它能不能正常打开"
+                          >
+                            {busy === "verify" ? "校验中…" : "校验"}
+                          </button>
+                        )}
                         <button
                           data-backup-restore={b.name}
                           onClick={() => setConfirmPath(b.path)}
@@ -1261,10 +1293,11 @@ export function BackupModal({
           <section className="mt-4 border-t border-line pt-3.5" data-import-section>
             <div className="flex flex-wrap items-baseline gap-x-2">
               <p className="text-[11.5px] tracking-wide text-ink-faint">
-                从导出文件 / Anki 牌组导入（合并）
+                从导出文件 / Anki 牌组 / 制卡稿导入（合并）
               </p>
               <span className="text-[11px] text-ink-faint">
-                并进当前库，同名卡组自动合并；重复的卡按内容识别，图片按内容去重
+                并进当前库，同名卡组自动合并；重复的卡按内容识别；Markdown 制卡稿
+                （.md）或带图片的制卡稿包（.zip，规则见 导入模板/AGENT-IMPORT.md）直接选进来即可
               </span>
             </div>
 
@@ -1304,7 +1337,8 @@ export function BackupModal({
               <div className="mt-2 space-y-1 text-[11.5px] leading-relaxed text-ink-faint">
                 <p>
                   这个目录里还没有可导入的文件。先在下面「导出」里导一份 JSON（勾上富文本才无损），
-                  或把 Anki 导出的 .apkg 放进这个目录（Anki 里要勾「支持旧版 Anki 版本」）。
+                  把 Anki 导出的 .apkg 放进这个目录，或把 agent 生成的制卡稿放进来
+                  （.md 文字稿，或 .zip 包＝制卡稿 + images/ 图片文件夹）。
                 </p>
                 {/* 空列表时最容易误会成「没有导入功能」：把实际在查的目录写出来，
                     目录指错（比如指到空的网盘同步夹）一眼就能发现 */}

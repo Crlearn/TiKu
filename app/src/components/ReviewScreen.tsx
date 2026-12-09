@@ -1,15 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Check, GitBranch, Layers, Redo2, Undo2 } from "lucide-react";
+import { ArrowLeft, BookOpen, Check, GitBranch, Layers, Redo2, Undo2 } from "lucide-react";
 import { api } from "../api";
 import { analysisOf, parseChoice, readConfig, shuffleOptions } from "../lib/choice";
 import { readQuestions } from "../lib/knowledge";
-import { resolveShuffle, setClozeStyle, useClozeStyle, useShuffleScope } from "../lib/prefs";
+import {
+  resolveShuffle,
+  setClozeStyle,
+  setMaterialMode,
+  useClozeStyle,
+  useMaterialMode,
+  useShuffleScope,
+} from "../lib/prefs";
 import { formatBinding, matchesBinding, readBindings } from "../lib/shortcuts";
 import type { QueueItem, QueueMode, Rating, TagStat } from "../types";
 import { AnalysisBlock } from "./AnalysisBlock";
 import { ChoiceView } from "./ChoiceView";
 import { ContentView, type BlankPlay } from "./ContentView";
 import { KnowledgeQuestions } from "./KnowledgeQuestions";
+import { MaterialReview } from "./MaterialReview";
 import { TagQuizPicker } from "./TagQuizPicker";
 import { timedItemOf, TimeReport, type TimedItem } from "./TimeReport";
 import { TimerWidget } from "./TimerWidget";
@@ -187,6 +195,16 @@ export function ReviewScreen({
     () => (card?.notetype_type === "KNOWLEDGE" ? readQuestions(card.config) : []),
     [card],
   );
+  /**
+   * 材料模式：KNOWLEDGE 卡写了「内容」（材料正文）且带附题时启用——
+   * 左栏材料、右栏逐题作答，禁用整卡翻面，评分仍是整卡一评。
+   * 没写内容的一带多卡维持原来的竖排 + 整卡翻面。
+   */
+  const materialActive =
+    card?.notetype_type === "KNOWLEDGE" &&
+    knowledgeQuestions.length > 0 &&
+    (card.front ?? "").trim().length > 0;
+  const materialMode = useMaterialMode();
 
   /** 当前复习组：只有它能在正面被单独揭开（文字空与图片遮罩同一套编号） */
   const activeGid = revealed ? 0 : (card?.cloze_gid ?? 0);
@@ -446,6 +464,8 @@ export function ReviewScreen({
         return;
       }
       if (finished || !card) return;
+      // 材料模式禁用整卡翻面：reveal 由逐题作答驱动，空格/评分键不插手
+      if (materialActive && !revealed) return;
       if (matchesBinding(e, keys.reveal) || e.key === "Enter") {
         e.preventDefault();
         if (!revealed) setRevealed(true);
@@ -465,7 +485,7 @@ export function ReviewScreen({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [card, revealed, finished, grade, onExit, undo, redo, keys]);
+  }, [card, revealed, finished, grade, onExit, undo, redo, keys, materialActive]);
 
   const progress = total > 0 ? Math.min(1, idx / total) : 0;
   const isQuiz = !practiceCardId && !!quizCount;
@@ -538,6 +558,17 @@ export function ReviewScreen({
           >
             {clozeStyle === "underline" ? "遮挡：留白" : "遮挡：[…]"}
           </button>
+          {materialActive && !finished && (
+            <button
+              data-material-mode
+              onClick={() => setMaterialMode(materialMode === "quiz" ? "recite" : "quiz")}
+              title="做题模式：全部答完出答案；背题模式：选一个立即出对错。全局生效，点一下切换"
+              className="flex shrink-0 items-center gap-1 rounded border border-line px-2 py-1 text-[11px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+            >
+              <BookOpen size={12} strokeWidth={1.8} />
+              {materialMode === "quiz" ? "做题" : "背题"}
+            </button>
+          )}
           {!finished && card && card.tags.length > 0 && (
             <button
               data-inline-tag-quiz
@@ -721,16 +752,20 @@ export function ReviewScreen({
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex min-h-full w-full max-w-[720px] flex-col px-4 py-5 min-[900px]:px-6 min-[900px]:py-7">
+          <div
+            className={`mx-auto flex min-h-full w-full flex-col px-4 py-5 min-[900px]:px-6 min-[900px]:py-7 ${
+              materialActive ? "max-w-[1080px]" : "max-w-[720px]"
+            }`}
+          >
             {/*
               点卡片翻面：问答/选择这类「整卡一翻到底」的卡保留（点空白也等于翻面，够顺手）；
               填空卡不接点击——它的正面是「点一处揭一处」，卡片 padding、正文行间这些空白
               被误点就会把当前组全露了，所以那边只认底部按钮与空格。
             */}
             <div
-              onClick={isCloze ? undefined : () => setRevealed(true)}
+              onClick={isCloze || materialActive ? undefined : () => setRevealed(true)}
               className={`rounded-xl border border-line bg-surface px-5 py-6 shadow-[0_1px_2px_rgba(0,0,0,0.035)] transition min-[900px]:px-8 min-[900px]:py-8 ${
-                !isCloze && !revealed ? "cursor-pointer hover:border-[#dcd4c8]" : ""
+                !isCloze && !materialActive && !revealed ? "cursor-pointer hover:border-[#dcd4c8]" : ""
               }`}
             >
               <div className="mb-4 flex items-center gap-2">
@@ -759,27 +794,44 @@ export function ReviewScreen({
                 翻开时把同一块区域换成背面的渲染，空白处就地变答案，
                 和 Anki / Enhanced Cloze 的手感一致（点空白即原处展开）。
               */}
-              <ContentView
-                source={isCloze && revealed ? card?.back : card?.front}
-                interactive={!revealed}
-                reveal={revealed}
-                play={play}
-                oiMask={isCloze}
-                openGids={openGids}
-                activeGid={activeGid}
-                onToggleRegion={toggleRegion}
-                className="text-[15.5px] leading-[1.85] text-ink min-[900px]:text-[16.5px]"
-                placeholder="（空卡片）"
-              />
+              {materialActive ? (
+                /* 材料模式：左材料右逐题，作答完触发 revealed */
+                <MaterialReview
+                  key={card?.card_id}
+                  cardId={card?.card_id}
+                  material={card?.front ?? ""}
+                  questions={knowledgeQuestions}
+                  revealed={revealed}
+                  onAllAnswered={() => setRevealed(true)}
+                  letters={cfg.letters}
+                  analysisInline={cfg.analysisInline}
+                  shuffle={shuffleOn}
+                />
+              ) : (
+                <>
+                  <ContentView
+                    source={isCloze && revealed ? card?.back : card?.front}
+                    interactive={!revealed}
+                    reveal={revealed}
+                    play={play}
+                    oiMask={isCloze}
+                    openGids={openGids}
+                    activeGid={activeGid}
+                    onToggleRegion={toggleRegion}
+                    className="text-[15.5px] leading-[1.85] text-ink min-[900px]:text-[16.5px]"
+                    placeholder="（空卡片）"
+                  />
 
-              <KnowledgeQuestions
-                questions={knowledgeQuestions}
-                revealed={revealed}
-                letters={cfg.letters}
-                analysisInline={cfg.analysisInline}
-                shuffle={shuffleOn}
-                className="mt-4"
-              />
+                  <KnowledgeQuestions
+                    questions={knowledgeQuestions}
+                    revealed={revealed}
+                    letters={cfg.letters}
+                    analysisInline={cfg.analysisInline}
+                    shuffle={shuffleOn}
+                    className="mt-4"
+                  />
+                </>
+              )}
 
               {choice && (
                 <ChoiceView
@@ -813,9 +865,13 @@ export function ReviewScreen({
 
             {!revealed && (
               <p className="mt-4 text-center text-[11.5px] text-ink-faint">
-                {isCloze
-                  ? "点空白或图上的遮罩揭一处，再点一下收回；下方按钮或 Shift+空格看全部"
-                  : "点卡片或按空格显示答案"}
+                {materialActive
+                  ? materialMode === "quiz"
+                    ? "右栏逐题作答：选答案提交，全部答完统一出答案再评分；材料在左栏，窄屏可折叠"
+                    : "右栏逐题背题：选一个立即出对错和解析；材料在左栏，窄屏可折叠"
+                  : isCloze
+                    ? "点空白或图上的遮罩揭一处，再点一下收回；下方按钮或 Shift+空格看全部"
+                    : "点卡片或按空格显示答案"}
               </p>
             )}
 
@@ -827,15 +883,25 @@ export function ReviewScreen({
       {/* 底部：评分 */}
       {!finished && queue !== null && (
         <footer className="shrink-0 border-t border-line bg-paper/95 px-4 py-3 min-[900px]:px-6">
-          <div className="mx-auto w-full max-w-[720px]">
+          <div
+            className={`mx-auto w-full ${
+              materialActive ? "max-w-[1080px]" : "max-w-[720px]"
+            }`}
+          >
             {!revealed ? (
-              <button
-                onClick={() => setRevealed(true)}
-                title={`快捷键：${formatBinding(keys.reveal)}`}
-                className="w-full rounded-md bg-ink py-2.5 text-[13px] text-paper transition hover:bg-ink-mid"
-              >
-                {isCloze ? "查看答案" : "显示答案"}
-              </button>
+              materialActive ? (
+                <div className="rounded-md border border-dashed border-line py-2 text-center text-[12px] text-ink-faint">
+                  逐题作答中…全部提交后出答案、评分
+                </div>
+              ) : (
+                <button
+                  onClick={() => setRevealed(true)}
+                  title={`快捷键：${formatBinding(keys.reveal)}`}
+                  className="w-full rounded-md bg-ink py-2.5 text-[13px] text-paper transition hover:bg-ink-mid"
+                >
+                  {isCloze ? "查看答案" : "显示答案"}
+                </button>
+              )
             ) : (
               <div className="grid grid-cols-3 gap-2">
                 {RATINGS.map((r) => {

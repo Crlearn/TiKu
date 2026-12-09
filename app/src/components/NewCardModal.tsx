@@ -21,7 +21,7 @@ import {
   type KnowledgeQuestion,
 } from "../lib/knowledge";
 import { mergeTags, parseTags, withoutTag } from "../lib/tags";
-import type { CardSummary, NotetypeInfo } from "../types";
+import type { CardSummary, NotetypeInfo, TagStat } from "../types";
 import { AnalysisBlock } from "./AnalysisBlock";
 import { ChoiceView } from "./ChoiceView";
 import { ContentView } from "./ContentView";
@@ -34,6 +34,8 @@ import { KnowledgeQuestions } from "./KnowledgeQuestions";
 const DRAFT_PREFIX = "tiku.cardDraft.";
 /** 超过 48 小时的草稿视为废弃，不恢复 */
 const DRAFT_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+/** 用过这么多次的标签算「常用」，在标签区给快捷入口 */
+const COMMON_TAG_MIN_COUNT = 5;
 
 interface CardDraft {
   notetypeId: string;
@@ -41,6 +43,8 @@ interface CardDraft {
   fields: Record<string, unknown>;
   /** 卡片级配置（选项字母、解析并入答案），跟字段一起存，恢复时不会丢 */
   config?: ChoiceConfig;
+  /** 标签也要跟着草稿存：否则关掉再打开，内容回来了标签却没了 */
+  tags?: string[];
   savedAt: number;
 }
 
@@ -48,10 +52,11 @@ function draftKey(ntId: string): string {
   return DRAFT_PREFIX + ntId;
 }
 
-/** 草稿内容统一成 { docs, config }，读写两处共用 */
+/** 草稿内容统一成 { docs, config, tags }，读写两处共用 */
 interface DraftContent {
   docs: Record<string, PMNode>;
   config: ChoiceConfig;
+  tags: string[];
 }
 
 const DEFAULT_CONFIG: ChoiceConfig = { letters: true, analysisInline: false, shuffle: false };
@@ -67,16 +72,25 @@ function readDraft(ntId: string): DraftContent | null {
     }
     const docs: Record<string, PMNode> = {};
     for (const [k, v] of Object.entries(d.fields)) docs[k] = valueToDoc(v);
-    return { docs, config: { ...DEFAULT_CONFIG, ...(d.config ?? {}) } };
+    return {
+      docs,
+      config: { ...DEFAULT_CONFIG, ...(d.config ?? {}) },
+      tags: Array.isArray(d.tags) ? d.tags : [],
+    };
   } catch {
     return null;
   }
 }
 
-function writeDraft(ntId: string, docs: Record<string, PMNode>, config: ChoiceConfig): void {
+function writeDraft(
+  ntId: string,
+  docs: Record<string, PMNode>,
+  config: ChoiceConfig,
+  tags: string[],
+): void {
   const fields: Record<string, unknown> = {};
   for (const [k, doc] of Object.entries(docs)) fields[k] = doc.toJSON();
-  const d: CardDraft = { notetypeId: ntId, fields, config, savedAt: Date.now() };
+  const d: CardDraft = { notetypeId: ntId, fields, config, tags, savedAt: Date.now() };
   try {
     localStorage.setItem(draftKey(ntId), JSON.stringify(d));
   } catch {
@@ -107,6 +121,8 @@ interface Props {
   open: boolean;
   notetypes: NotetypeInfo[];
   deckName: string | null;
+  /** 全库标签清单，用来在标签区给出「常用标签」快捷选择 */
+  tags?: TagStat[];
   /** 传入则为编辑模式 */
   editing?: CardSummary | null;
   onClose: () => void;
@@ -118,7 +134,7 @@ interface Props {
   ) => Promise<void>;
 }
 
-export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSubmit }: Props) {
+export function NewCardModal({ open, notetypes, deckName, tags: allTags = [], editing, onClose, onSubmit }: Props) {
   const [ntId, setNtId] = useState("");
   const [docs, setDocs] = useState<Record<string, PMNode>>({});
   const [cfg, setCfg] = useState<ChoiceConfig>(DEFAULT_CONFIG);
@@ -136,10 +152,12 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
   /** 最新内容的引用，供草稿定时器读取，避免在 setState 里做副作用 */
   const docsRef = useRef<Record<string, PMNode>>({});
   const cfgRef = useRef<ChoiceConfig>(DEFAULT_CONFIG);
+  const tagsRef = useRef<string[]>([]);
   useEffect(() => {
     docsRef.current = docs;
     cfgRef.current = cfg;
-  }, [docs, cfg]);
+    tagsRef.current = cardTags;
+  }, [docs, cfg, cardTags]);
 
   useEffect(() => {
     if (!open) {
@@ -168,7 +186,7 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
       const restored = draft && Object.values(draft.docs).some((d) => !isDocEmpty(d));
       setDocs(restored ? draft!.docs : {});
       setCfg(restored ? draft!.config : DEFAULT_CONFIG);
-      setCardTags([]);
+      setCardTags(restored ? draft!.tags : []);
       setTagDraft("");
       setTypeNote(null);
     }
@@ -179,9 +197,22 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
     () => (current ? [...current.fields].sort((a, b) => a.order - b.order) : []),
     [current],
   );
+  /** 预览只摆有内容的字段：填空的解析为空时不再占一块「（空）」 */
+  const previewFields = useMemo(
+    () => sortedFields.filter((f) => docs[f.name] && !isDocEmpty(docs[f.name])),
+    [sortedFields, docs],
+  );
   const questions = useMemo(
     () => (current?.type === "KNOWLEDGE" ? readQuestions(cfg) : []),
     [current, cfg],
+  );
+  /** 常用标签：用过阈值次数的、且这张卡上还没有的，直接点一下就加上 */
+  const commonTags = useMemo(
+    () =>
+      allTags
+        .filter((t) => t.count >= COMMON_TAG_MIN_COUNT && !cardTags.includes(t.tag))
+        .map((t) => t.tag),
+    [allTags, cardTags],
   );
 
   const setDoc = useCallback((name: string, doc: PMNode) => {
@@ -244,7 +275,7 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
     if (!editing) clearDraft(ntId);
     setNtId(nextId);
     setDocs(moved);
-    // 附题只在知识卡里有意义；离开时丢掉，回来时给一个空数组。
+    // 附题只在一带多里有意义；离开时丢掉，回来时给一个空数组。
     // 更新函数里直接读旧 cfg，避免连着切两次时拿到过期状态。
     setCfg((c) => {
       const { questions: _old, ...rest } = c;
@@ -297,7 +328,9 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
         // 输入法下敲的 `$…$` 不会触发输入规则，落库前统一转成公式节点
         fields[f.name] = normalizeTypedMath(docs[f.name] ?? emptyDoc()).toJSON();
       }
-      await onSubmit(current.id, fields, { ...cfg }, cardTags);
+      // 标签框里还没回车的文字也要算进来：直接点保存 / Ctrl+Enter 时不会先触发收标签
+      const nextTags = mergeTags(cardTags, parseTags(tagDraft));
+      await onSubmit(current.id, fields, { ...cfg }, nextTags);
       if (!editing) clearDraft(current.id);
       onClose();
     } catch (e) {
@@ -305,25 +338,27 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
     } finally {
       setBusy(false);
     }
-  }, [busy, cfg, current, docs, editing, onClose, onSubmit, sortedFields]);
+  }, [busy, cardTags, cfg, current, docs, editing, onClose, onSubmit, sortedFields, tagDraft]);
 
   /** Escape / 遮罩：编辑模式 = 保存并关闭；新建模式 = 存草稿后关闭（误关可恢复） */
   const handleDismiss = useCallback(() => {
+    // 标签框里还没回车的文字，关闭 / 存草稿时一并算上
+    const nextTags = mergeTags(cardTags, parseTags(tagDraft));
     if (!editing) {
       const latest = docsRef.current;
       if (ntId && !Object.values(latest).every((d) => isDocEmpty(d))) {
-        writeDraft(ntId, latest, cfgRef.current);
+        writeDraft(ntId, latest, cfgRef.current, nextTags);
       }
       onClose();
       return;
     }
     // 没改动就不重复写库、不弹「卡片已更新」
-    if (contentSignature(ntId, docs, cfg, cardTags) === snapshotRef.current) {
+    if (contentSignature(ntId, docs, cfg, nextTags) === snapshotRef.current) {
       onClose();
       return;
     }
     void submit();
-  }, [cfg, editing, docs, ntId, onClose, submit, cardTags]);
+  }, [cfg, editing, docs, ntId, onClose, submit, cardTags, tagDraft]);
 
   // Escape 关闭：与 CardDetailModal 一致；编辑模式会先保存
   useEffect(() => {
@@ -344,7 +379,7 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
     const t = setInterval(() => {
       const latest = docsRef.current;
       if (Object.values(latest).every((d) => isDocEmpty(d))) return;
-      writeDraft(ntId, latest, cfgRef.current);
+      writeDraft(ntId, latest, cfgRef.current, tagsRef.current);
     }, 30000);
     return () => clearInterval(t);
   }, [open, editing, ntId]);
@@ -441,7 +476,7 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
               </div>
             ) : (
               <div className="grid gap-4">
-                {sortedFields.map((f) => {
+                {previewFields.map((f) => {
                   const doc = docs[f.name];
                   return (
                     <div key={f.name}>
@@ -450,12 +485,14 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
                         <ContentView
                           source={doc ? docToMarker(doc) : ""}
                           className="text-[14px] leading-[1.8] text-ink"
-                          placeholder="（空）"
                         />
                       </div>
                     </div>
                   );
                 })}
+                {previewFields.length === 0 && (
+                  <p className="text-[12px] text-ink-faint">（还没有内容）</p>
+                )}
                 <KnowledgeQuestions
                   questions={questions}
                   revealed
@@ -489,7 +526,9 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
                       i === 0
                         ? current?.type === "CLOZE"
                           ? "整段话写在这里，再选中要挖空的字…"
-                          : "在这里输入问题…"
+                          : current?.type === "KNOWLEDGE"
+                            ? "材料正文写在这里：几个小题共用的题干/资料；配题在下方「附题」"
+                            : "在这里输入问题…"
                         : "在这里输入答案（可留空）…"
                     }
                   />
@@ -615,6 +654,23 @@ export function NewCardModal({ open, notetypes, deckName, editing, onClose, onSu
                   className="min-w-[8em] flex-1 bg-transparent px-1 text-[12px] text-ink outline-none placeholder:text-ink-faint"
                 />
               </div>
+              {commonTags.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                  <span className="text-[11px] text-ink-faint">常用</span>
+                  {commonTags.map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setCardTags((ts) => mergeTags(ts, [t]))}
+                      title={`加上 #${t}`}
+                      data-common-tag={t}
+                      className="rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+                    >
+                      #{t}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

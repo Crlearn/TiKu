@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { hideClozeAnswers, newQuestion, readQuestions, withQuestions, type KnowledgeQuestion } from "./knowledge";
 
-describe("知识卡附题", () => {
+describe("一带多附题", () => {
   it("坏数据不炸，合法题型按原样读回", () => {
     const q = newQuestion("CHOICE");
     const bad = [{ id: "x", kind: "BAD" }, null] as unknown as KnowledgeQuestion[];

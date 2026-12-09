@@ -74,6 +74,10 @@ function roleLabel(role: CsvRole): string {
       return "题型";
     case "tags":
       return "标签";
+    case "group":
+      return "材料组";
+    case "material":
+      return "材料";
     case "field":
       return "字段";
   }
@@ -247,7 +251,7 @@ export function CsvImportModal({
 
   // 被映射成字段的列数：少于 1 列时不让往下走，后端也会拒
   const fieldCount = roles.filter((r) => r.role === "field").length;
-  const specialCount = (kind: "deck" | "type" | "tags") =>
+  const specialCount = (kind: "deck" | "type" | "tags" | "group" | "material") =>
     roles.filter((r) => r.role === kind).length;
   /** 默认卡组的候选：已有的「父 / 子」路径，省得手敲错一个字落进新卡组 */
   const deckPaths = useMemo(() => {
@@ -433,7 +437,9 @@ export function CsvImportModal({
                                 if (v === "field") {
                                   setRole(i, { role: "field", name });
                                 } else {
-                                  setRole(i, { role: v as "ignore" | "deck" | "type" | "tags" });
+                                  setRole(i, {
+                                    role: v as "ignore" | "deck" | "type" | "tags" | "group" | "material",
+                                  });
                                 }
                               }}
                               className={`rounded border bg-transparent px-1 py-0.5 text-[11.5px] outline-none ${
@@ -447,6 +453,8 @@ export function CsvImportModal({
                               <option value="deck">卡组</option>
                               <option value="type">题型</option>
                               <option value="tags">标签</option>
+                              <option value="group">材料组</option>
+                              <option value="material">材料</option>
                             </select>
                           </td>
                           <td className="px-2 py-1.5">
@@ -516,12 +524,14 @@ export function CsvImportModal({
 
               {(specialCount("deck") > 1 ||
                 specialCount("type") > 1 ||
-                specialCount("tags") > 1) && (
+                specialCount("tags") > 1 ||
+                specialCount("group") > 1 ||
+                specialCount("material") > 1) && (
                 <p className="text-[11.5px] leading-relaxed text-[#8a6b4f]">
-                  卡组 / 题型 / 标签 各只认最左边那一列，多选的部分会被忽略。
+                  卡组 / 题型 / 标签 / 材料组 / 材料 各只认最左边那一列，多选的部分会被忽略。
                 </p>
               )}
-              {fieldCount === 0 && (
+              {fieldCount === 0 && specialCount("group") === 0 && (
                 <p className="text-[11.5px] leading-relaxed text-[#8f3a26]">
                   至少把一列标成「字段」，否则没有内容可以导入。
                 </p>
@@ -646,7 +656,7 @@ export function CsvImportModal({
               <button
                 data-csv-to-plan
                 onClick={() => void runPlan(keepDuplicates)}
-                disabled={fieldCount === 0 || busy === "plan"}
+                disabled={(fieldCount === 0 && specialCount("group") === 0) || busy === "plan"}
                 className="rounded-md bg-[#8f3a26] px-3 py-1.5 text-[12px] text-white transition hover:brightness-95 disabled:opacity-50"
               >
                 {busy === "plan" ? "预检中…" : "下一步：预检"}

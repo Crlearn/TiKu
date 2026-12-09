@@ -203,7 +203,7 @@ describe("纯文本抽取", () => {
   });
 
   it("直接传 PMNode 不当作空文档", () => {
-    // 知识卡附题在内存里存的就是 PMNode；以前会走进「type 不是 doc」的分支，显示成空白
+    // 一带多附题在内存里存的就是 PMNode；以前会走进「type 不是 doc」的分支，显示成空白
     const doc = markerToDoc("尾数法：先看末位");
     expect(valueToDoc(doc)).toBe(doc);
     expect(valueToPlain(doc)).toBe("尾数法：先看末位");

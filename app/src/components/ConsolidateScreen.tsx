@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { ArrowLeft, Check, Layers, RotateCcw } from "lucide-react";
+import { ArrowLeft, BookOpen, Check, Layers, RotateCcw } from "lucide-react";
 import { api } from "../api";
 import { analysisOf, parseChoice, readConfig, shuffleOptions } from "../lib/choice";
 import { readQuestions } from "../lib/knowledge";
-import { resolveShuffle, useShuffleScope } from "../lib/prefs";
+import {
+  resolveShuffle,
+  setMaterialMode,
+  useMaterialMode,
+  useShuffleScope,
+} from "../lib/prefs";
 import type { ConsolidateItem, ConsolidateSettings, TagStat } from "../types";
 import { AnalysisBlock } from "./AnalysisBlock";
 import { ChoiceView } from "./ChoiceView";
 import { ContentView } from "./ContentView";
 import { KnowledgeQuestions } from "./KnowledgeQuestions";
+import { MaterialReview } from "./MaterialReview";
 import { TagQuizPicker } from "./TagQuizPicker";
 import { timedItemOf, TimeReport, type TimedItem } from "./TimeReport";
 import { TimerWidget } from "./TimerWidget";
@@ -192,6 +198,12 @@ export function ConsolidateScreen({
     () => (card?.notetype_type === "KNOWLEDGE" ? readQuestions(card.config) : []),
     [card],
   );
+  /** 材料模式判定与复习页同一套：KNOWLEDGE + 内容非空 + 带附题 */
+  const materialActive =
+    card?.notetype_type === "KNOWLEDGE" &&
+    knowledgeQuestions.length > 0 &&
+    (card.front ?? "").trim().length > 0;
+  const materialMode = useMaterialMode();
 
   const answer = useCallback(
     async (correct: boolean) => {
@@ -240,6 +252,8 @@ export function ConsolidateScreen({
         return;
       }
       if (session.finished || !card) return;
+      // 材料模式禁用整卡翻面：reveal 由逐题作答驱动，空格/数字键不插手
+      if (materialActive && !revealed) return;
       if (e.key === " " || e.key === "Enter") {
         e.preventDefault();
         setRevealed(true);
@@ -262,7 +276,7 @@ export function ConsolidateScreen({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [card, revealed, session.finished, answer, onExit]);
+  }, [card, revealed, session.finished, answer, onExit, materialActive]);
 
   const sceneName = deckName ?? "全部卡片";
 
@@ -307,6 +321,17 @@ export function ConsolidateScreen({
                   : `第 ${session.round} / ${MAX_ROUNDS} 轮 · 队里还剩 ${session.queue.length} 题`}
             </p>
           </div>
+          {materialActive && !session.finished && (
+            <button
+              data-material-mode
+              onClick={() => setMaterialMode(materialMode === "quiz" ? "recite" : "quiz")}
+              title="做题模式：全部答完出答案；背题模式：选一个立即出对错。全局生效，点一下切换"
+              className="flex shrink-0 items-center gap-1 rounded border border-line px-2 py-1 text-[11px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+            >
+              <BookOpen size={12} strokeWidth={1.8} />
+              {materialMode === "quiz" ? "做题" : "背题"}
+            </button>
+          )}
           <TimerWidget
             startedAt={questionStart}
             active={loaded && !session.finished}
@@ -403,12 +428,16 @@ export function ConsolidateScreen({
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex min-h-full w-full max-w-[720px] flex-col px-4 py-5 min-[900px]:px-6 min-[900px]:py-7">
+          <div
+            className={`mx-auto flex min-h-full w-full flex-col px-4 py-5 min-[900px]:px-6 min-[900px]:py-7 ${
+              materialActive ? "max-w-[1080px]" : "max-w-[720px]"
+            }`}
+          >
             {/* 巩固页只排「正面 + 分隔线 + 背面」两段，没有逐处揭示，点卡片翻面不会误伤 */}
             <div
-              onClick={() => setRevealed(true)}
+              onClick={materialActive ? undefined : () => setRevealed(true)}
               className={`rounded-xl border border-line bg-surface px-5 py-6 shadow-[0_1px_2px_rgba(0,0,0,0.035)] transition min-[900px]:px-8 min-[900px]:py-8 ${
-                revealed ? "" : "cursor-pointer hover:border-[#dcd4c8]"
+                !materialActive && !revealed ? "cursor-pointer hover:border-[#dcd4c8]" : ""
               }`}
             >
               <div className="mb-4 flex items-center gap-2">
@@ -430,20 +459,36 @@ export function ConsolidateScreen({
                 )}
               </div>
 
-              <ContentView
-                source={card?.front}
-                className="text-[15.5px] leading-[1.85] text-ink min-[900px]:text-[16.5px]"
-                placeholder="（空卡片）"
-              />
+              {materialActive ? (
+                <MaterialReview
+                  key={card?.card_id}
+                  cardId={card?.card_id}
+                  material={card?.front ?? ""}
+                  questions={knowledgeQuestions}
+                  revealed={revealed}
+                  onAllAnswered={() => setRevealed(true)}
+                  letters={cfg.letters}
+                  analysisInline={cfg.analysisInline}
+                  shuffle={shuffleOn}
+                />
+              ) : (
+                <>
+                  <ContentView
+                    source={card?.front}
+                    className="text-[15.5px] leading-[1.85] text-ink min-[900px]:text-[16.5px]"
+                    placeholder="（空卡片）"
+                  />
 
-              <KnowledgeQuestions
-                questions={knowledgeQuestions}
-                revealed={revealed}
-                letters={cfg.letters}
-                analysisInline={cfg.analysisInline}
-                shuffle={shuffleOn}
-                className="mt-4"
-              />
+                  <KnowledgeQuestions
+                    questions={knowledgeQuestions}
+                    revealed={revealed}
+                    letters={cfg.letters}
+                    analysisInline={cfg.analysisInline}
+                    shuffle={shuffleOn}
+                    className="mt-4"
+                  />
+                </>
+              )}
 
               {choice && (
                 <ChoiceView
@@ -477,7 +522,11 @@ export function ConsolidateScreen({
 
             {!revealed && (
               <p className="mt-4 text-center text-[11.5px] text-ink-faint">
-                先自己回想一遍，再点卡片或按空格
+                {materialActive
+                  ? materialMode === "quiz"
+                    ? "右栏逐题作答：选答案提交，全部答完统一出答案再评分；材料在左栏，窄屏可折叠"
+                    : "右栏逐题背题：选一个立即出对错和解析；材料在左栏，窄屏可折叠"
+                  : "先自己回想一遍，再点卡片或按空格"}
               </p>
             )}
 
@@ -488,14 +537,22 @@ export function ConsolidateScreen({
 
       {!session.finished && loaded && (
         <footer className="shrink-0 border-t border-line bg-paper/95 px-4 py-3 min-[900px]:px-6">
-          <div className="mx-auto w-full max-w-[720px]">
+          <div
+            className={`mx-auto w-full ${materialActive ? "max-w-[1080px]" : "max-w-[720px]"}`}
+          >
             {!revealed ? (
-              <button
-                onClick={() => setRevealed(true)}
-                className="w-full rounded-md bg-[#8a6b4f] py-2.5 text-[13px] text-white transition hover:brightness-95"
-              >
-                显示答案
-              </button>
+              materialActive ? (
+                <div className="rounded-md border border-dashed border-line py-2 text-center text-[12px] text-ink-faint">
+                  逐题作答中…全部提交后出答案、评分
+                </div>
+              ) : (
+                <button
+                  onClick={() => setRevealed(true)}
+                  className="w-full rounded-md bg-[#8a6b4f] py-2.5 text-[13px] text-white transition hover:brightness-95"
+                >
+                  显示答案
+                </button>
+              )
             ) : (
               <div className="grid grid-cols-2 gap-2">
                 <button

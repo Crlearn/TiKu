@@ -184,3 +184,28 @@ export function resolveShuffle(
   if (!scope.enabled) return false;
   return scope.mode === "all" || (!!deckId && scope.deckIds.includes(deckId));
 }
+
+// ---------------- 材料做题模式（做题 / 背题） ----------------
+
+/**
+ * 材料模式（一带多 + 材料正文）的作答方式，全局一份，复习页顶栏一键切：
+ *   quiz   做题——逐题选中提交，全部答完才统一出答案，最接近考场
+ *   recite 背题——选一个立即出对错和解析，适合快速过考点
+ */
+export type MaterialMode = "quiz" | "recite";
+
+const materialMode = createStore<MaterialMode>("tiku.materialMode", "quiz", (v) =>
+  v === "recite" ? "recite" : "quiz",
+);
+
+export function getMaterialMode(): MaterialMode {
+  return materialMode.get();
+}
+
+export function setMaterialMode(next: MaterialMode) {
+  materialMode.set(next);
+}
+
+export function useMaterialMode(): MaterialMode {
+  return materialMode.use();
+}

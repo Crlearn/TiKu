@@ -493,6 +493,8 @@ export const api = {
   backupNow: (dir: string, includeMedia: boolean, keep: number) =>
     invoke<BackupResult>("backup_now", { dir, includeMedia, keep }),
   listBackups: (dir: string) => invoke<BackupEntry[]>("list_backups", { dir }),
+  /** 旧备份补做完整性校验，通过后标记为已校验 */
+  verifyBackup: (dir: string, name: string) => invoke<void>("verify_backup", { dir, name }),
   /** 导出到 `<dir>/导出/tiku-<时间戳>.<csv|json>`，范围与列由五个开关决定 */
   exportData: (dir: string, format: "csv" | "json", options: ExportOptions) =>
     invoke<ExportResult>("export_data", { dir, format, options }),

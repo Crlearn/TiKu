@@ -1,12 +1,15 @@
 -- ============================================================
--- TiKu 数据模型 v1（已冻结，基线 user_version = 8）
+-- TiKu 数据模型 v1（已冻结，基线 user_version = 13）
 --
 -- 冻结的含义：**语义定稿，之后只加不改**。
 --   * 这份文件只在「新库」上执行一次（`include_str!` 编进二进制，user_version = 0 时整库跑），
 --     所以改它对已有数据库没有任何作用——结构变更一律另写 vN → vN+1 迁移。
---   * 不许改的：review 的调度列（interval 以天为单位、ease_factor、state 四态、
---     due_date 存本地零点毫秒），card.fields 的形态（ProseMirror doc JSON + 中文字段键），
---     sort_key 的字典序口径。这三处一旦有真实数据，改语义就得重算全库且无法回滚。
+--   * 不许改的：review 的调度列（interval 以天为单位、ease_factor、state 四态）、
+--     card.fields 的形态（ProseMirror doc JSON + 中文字段键），sort_key 的字典序口径。
+--     这三处一旦有真实数据，改语义就得重算全库且无法回滚。
+--   * due_date 是唯一的语义例外：P1-10 由「本地零点毫秒」改为「精确时刻毫秒」
+--     （learning/relearning 走 1/10 分钟步骤，长期 = 评分时刻 + 整天）。列结构未变，
+--     不需要迁移；新旧行混存也安全——到期判定一律用 `due_date <= now`。
 --   * 允许的：加表、加列（带默认值）、加索引。FSRS 之类的需求属于这一类，不冲突。
 --
 -- 命名说明：
@@ -26,12 +29,13 @@ CREATE TABLE notetype (
     id          TEXT PRIMARY KEY,              -- 客户端 UUID
     name        TEXT NOT NULL,                 -- 显示名，如「基础问答」
     type        TEXT NOT NULL
-                CHECK (type IN ('NOTE', 'QA', 'CHOICE', 'CLOZE')),
+                CHECK (type IN ('NOTE', 'QA', 'CHOICE', 'CLOZE', 'KNOWLEDGE')),
     fields      TEXT NOT NULL,                 -- JSON: [{"name":"问题","order":0},...]
     templates   TEXT NOT NULL,                 -- JSON: [{"name":"Card 1","front":"{{问题}}","back":"{{答案}}"}]
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
     sync_version INTEGER NOT NULL DEFAULT 0,
+    sync_device  TEXT NOT NULL DEFAULT '',
     deleted     INTEGER NOT NULL DEFAULT 0     -- 0/1
 );
 
@@ -56,6 +60,7 @@ CREATE TABLE deck (
     created_at         INTEGER NOT NULL,
     updated_at         INTEGER NOT NULL,
     sync_version       INTEGER NOT NULL DEFAULT 0,
+    sync_device  TEXT NOT NULL DEFAULT '',
     deleted            INTEGER NOT NULL DEFAULT 0
 );
 
@@ -78,6 +83,7 @@ CREATE TABLE card (
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
     sync_version INTEGER NOT NULL DEFAULT 0,
+    sync_device  TEXT NOT NULL DEFAULT '',
     deleted     INTEGER NOT NULL DEFAULT 0
 );
 
@@ -97,7 +103,7 @@ CREATE TABLE review (
     cloze_gid    INTEGER NOT NULL DEFAULT -1,  -- 非 cloze 用 -1 哨兵
     interval     REAL    NOT NULL DEFAULT 0,   -- 天，允许小数（hard 档 ×1.3）
     ease_factor  REAL    NOT NULL DEFAULT 2.5,
-    due_date     INTEGER NOT NULL,             -- 到期时刻（毫秒，归一到本地当日 00:00）
+    due_date     INTEGER NOT NULL,             -- 到期时刻（毫秒，精确；P1-10 起不再归一到零点）
     repetitions  INTEGER NOT NULL DEFAULT 0,
     state        TEXT    NOT NULL DEFAULT 'new'
                  CHECK (state IN ('new', 'learning', 'review', 'relearning')),
@@ -108,6 +114,7 @@ CREATE TABLE review (
     created_at   INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL,
     sync_version INTEGER NOT NULL DEFAULT 0,
+    sync_device  TEXT NOT NULL DEFAULT '',
     deleted      INTEGER NOT NULL DEFAULT 0,
     suspended    INTEGER NOT NULL DEFAULT 0,   -- 暂停：不进队列、不参与巩固，到期日保留
     PRIMARY KEY (card_id, template_ord, cloze_gid)
@@ -148,6 +155,7 @@ CREATE TABLE review_log (
     wrong_count_before    INTEGER,
     first_seen_before     INTEGER,
     sync_version    INTEGER NOT NULL DEFAULT 0,
+    sync_device  TEXT NOT NULL DEFAULT '',
     deleted         INTEGER NOT NULL DEFAULT 0
 );
 
@@ -173,7 +181,128 @@ INSERT INTO app_setting (key, value, updated_at) VALUES
     ('wrong_consolidation_max_rounds',   '3',       strftime('%s','now') * 1000);
 
 -- ------------------------------------------------------------
--- 7. card_fts：全文索引（外部维护，不用触发器）
+-- 7. tag：标签目录（空标签也能存在；card.tags 仍是卡片上的实际贴标签）
+-- ------------------------------------------------------------
+-- name 不加 UNIQUE：删除走 deleted=1 墓碑，同名新标签要能复用，唯一约束会挡路。
+-- 活跃同名由代码保证唯一；sort_key 用 fractional index，拖拽插入不用重排全表。
+CREATE TABLE tag (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    color       TEXT NOT NULL DEFAULT '',
+    sort_key    TEXT NOT NULL,
+    deleted     INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    sync_version INTEGER NOT NULL DEFAULT 0,
+    sync_device  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX idx_tag_active ON tag(deleted, sort_key);
+
+-- ------------------------------------------------------------
+-- 9. 同步逻辑时钟（P1-11）
+-- ------------------------------------------------------------
+-- sync_version 是 lamport 计数，sync_device 是最后改动设备的 id；
+-- 冲突按 (sync_version, sync_device) 全序比较，不用墙钟。
+-- 六张参与同步的表都挂 AFTER INSERT/UPDATE 触发器：普通写入自动推进，
+-- 合并远端时显式写版本，触发器不介入。新增表必须补上同样的触发器。
+
+INSERT INTO app_setting (key, value, updated_at) VALUES
+    ('sync_lamport',    '0', strftime('%s','now') * 1000),
+    ('sync_device_id',  '',  strftime('%s','now') * 1000);
+
+CREATE TRIGGER sync_notetype_ins AFTER INSERT ON notetype WHEN NEW.sync_version = 0 BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE notetype SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER sync_notetype_upd AFTER UPDATE ON notetype WHEN NEW.sync_version = OLD.sync_version BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE notetype SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+
+CREATE TRIGGER sync_deck_ins AFTER INSERT ON deck WHEN NEW.sync_version = 0 BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE deck SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER sync_deck_upd AFTER UPDATE ON deck WHEN NEW.sync_version = OLD.sync_version BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE deck SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+
+CREATE TRIGGER sync_card_ins AFTER INSERT ON card WHEN NEW.sync_version = 0 BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE card SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER sync_card_upd AFTER UPDATE ON card WHEN NEW.sync_version = OLD.sync_version BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE card SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+
+CREATE TRIGGER sync_review_ins AFTER INSERT ON review WHEN NEW.sync_version = 0 BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE review SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER sync_review_upd AFTER UPDATE ON review WHEN NEW.sync_version = OLD.sync_version BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE review SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+
+CREATE TRIGGER sync_review_log_ins AFTER INSERT ON review_log WHEN NEW.sync_version = 0 BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE review_log SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER sync_review_log_upd AFTER UPDATE ON review_log WHEN NEW.sync_version = OLD.sync_version BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE review_log SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+
+CREATE TRIGGER sync_tag_ins AFTER INSERT ON tag WHEN NEW.sync_version = 0 BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE tag SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER sync_tag_upd AFTER UPDATE ON tag WHEN NEW.sync_version = OLD.sync_version BEGIN
+    UPDATE app_setting SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'sync_lamport';
+    UPDATE tag SET
+        sync_version = (SELECT CAST(value AS INTEGER) FROM app_setting WHERE key = 'sync_lamport'),
+        sync_device  = COALESCE((SELECT value FROM app_setting WHERE key = 'sync_device_id'), '')
+    WHERE rowid = NEW.rowid;
+END;
+
+-- ------------------------------------------------------------
+-- 8. card_fts：全文索引（外部维护，不用触发器）
 -- ------------------------------------------------------------
 CREATE VIRTUAL TABLE card_fts USING fts5(
     card_id UNINDEXED,

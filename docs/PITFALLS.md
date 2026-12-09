@@ -120,6 +120,9 @@
 50. **CSV 回灌必须 `strict_notetype`**。本地已有同名题型但字段不同（本机「填空」是「内容」，CSV 里是「正面 / 背面」）时复用它，整行内容会落在不存在的字段上，导入不报错、库里全是空白卡。`Options.alias_suffix` 让后缀可配（Anki 用「（Anki）」，CSV 用「（CSV）」）。
 51. **`__TAURI_INTERNALS__.invoke` 是 `writable: false, configurable: false`**，patch 不掉。原生文件框没法用 CDP 绕过：`Object.defineProperty` 会静默失败，然后真的弹出模态框把脚本卡死在 `send()` 里。验证要走产品本身已有的入口（例如「导出目录里的表格」下拉），别在这上面耗时间。
 52. **未闭合引号会吞掉文件剩余部分**。这是 RFC 4180 的标准行为，不是 bug；`parse_csv` 不为此报错（Excel 手改的文件常有半截引号）。断言别写成「第二行还是两个单元格」。
+53. **「先取 A 配置、再取 B 登录态」的串联里不能 `if (!cfg) return`**。数据面板打开时要读两样东西：WebDAV 配置（可能为 `null`，只用百度的人从没配过）和百度登录态。写成「配置为空就 return」时，第二个 await 根本不会执行，`baidu` 一直是 `null`，界面永远显示「打开百度授权页」——用户明明授权过、`data/baidu_token.json` 也在，却每次都要重填授权码。只允许 `if (!alive) return`，缺配置就跳过 `setCloud` 继续往下走。
+54. **TS 接口字段风格跟后端 serde 对不上，编译期不报错，运行时全是 `undefined`**。同仓库里两种风格并存：`QueueItem` / `CardSummary` 没加 `rename_all`（线上是蛇形），`HistoryEntry` / `BaiduStatus` / `EfficiencyPoint` 加了 `rename_all = "camelCase"`（线上是驼峰）。抄错一侧的后果：`new Date(undefined)` → 界面上 `NaN-NaN-NaN`，`r.card_id.toLowerCase()` → 一敲筛选框就抛异常，`baidu.remote_dir` → 目录框永远空白。改结构体或加 `rename_all` 时，顺手搜一遍前端同名 interface。
+
 
 
 ## 八. 云同步（WebDAV / 百度网盘）
@@ -139,3 +142,22 @@
 6. 「不报错」的 bug 抓不到要靠实证断言：FTS 中文消失要数墨迹像素、开关失效要数 CSV 表头列数、沙箱误删要字节比对首尾中段。
 7. 后台起 dev 用 `run_in_background`，**命令里不要再加 `&`**——加了之后 shell 立刻退出（5 秒），GUI 子进程跟着被杀，表现为「日志文件 0 字节、端口不监听」。
 8. vite 只监听 `[::1]:1420` 时，`curl 127.0.0.1:1420` 返回 000 是正常的（要测 `http://[::1]:1420/`）；tauri 的 `localhost` 能解析过去，别误判成前端没起来。
+55. **用户自己的安装版开着时，dev 实例起不来 WebView2**。两者 identifier 相同、共用 `%LOCALAPPDATA%\com.tiku.desktop\EBWebView`，第二个实例报 `failed to create webview: WebView2 error HRESULT(0x8007139F) 组或资源的状态不是执行请求操作的正确状态`。别去杀用户的进程，给 dev 换个 WebView2 数据目录即可并存：`WEBVIEW2_USER_DATA_FOLDER=D:/.../app/_verify/wv2-dev`（验证完把这个目录删掉）。
+56. **窗口被遮挡时 `Page.captureScreenshot` 会返回上一帧**。连拍三张会发现 md5 一模一样，看到的是旧画面，很容易误判成「界面没变」。要么先 `Page.bringToFront` 再拍（必要时加 `captureBeyondViewport: true` 强制重绘），要么断言直接读 DOM `innerText` —— 后者不受合成器影响，更适合自动复核。
+57. **标签目录表建起来后，所有写 `card.tags` 的入口都要补 `ensure_tag`**。`create_card`/`update_card_with_config`/`add_tags`/导入的 `insert_card_row` 是四条独立路径，漏掉哪一条，贴上去的标签就不会出现在侧栏——而旧版 `list_tags` 从 `card.tags` 聚合，测试时很容易误以为「没改坏」。改成读 `tag` 表后这类遗漏才暴露。
+58. **`tag.name` 不能加 `UNIQUE`**：删除走 `deleted=1` 墓碑，同名标签贴回来时要复活同一行，唯一约束会挡路。活跃同名由 `ensure_tag` 保证；`list_tags` 也不再按次数降序，改按 `sort_key`（用户拖出来的顺序），旧断言「第一个是用得最多的」要同步改。
+59. **CDP 里拖 React 的 HTML5 拖拽要自己造 `DataTransfer`**：`new DragEvent("dragstart",{bubbles:true,dataTransfer:new DataTransfer()})`，并把 dragstart / dragover / drop 分三次发、中间留 100~200ms 让 React 的 state 落下。一次性发完 `onDragStart` 里的 `setTagDragId` 还没生效，drop 会被当成无效。
+60. **`due_date` 改成精确时刻后，所有到期阈值必须从「当天零点」换成 `now_ms()`**。`review::quota` 的 `review_available`、`fetch_due`、`count_review_available`、`db::deck_stats` 是四处独立判定，漏改哪一处，侧栏数字和队列就会对不上——尤其 1 分钟后才到期的日内步骤，用零点会把未来 23 小时的也提前算进来。长期间隔也从零点改成 `now + 整天`，旧断言 `due_date == local_midnight_ms(N)` 要改成范围断言。
+61. **日内步骤不能占每日复习限额**。`fetch_due` 若只按 `q.review_left` 截断，新卡首学后 1 分钟该重学时，一旦当天复习额度用完就取不出来，「1 分钟后再来」直接落空。拆成 `fetch_learning_due`（`state IN ('learning','relearning')`，不设 LIMIT）+ `fetch_due`（长期状态，受限额），合并后按到期时刻排序。
+62. **步骤序号别用统一公式**。`relearning` 被「重来」重置成 `repetitions = 0`，而 `learning` 由新卡首次「模糊」进入时 `repetitions` 已经是 1；两者起点差一格。用 `(reps - 1)` 一路算会让 learning 首步直接跳到 10 分钟。预览文案同样不能只拿 `interval_label(interval)`，否则 1 分钟的步显示成「1 天」。
+63. **缩略图不要放 `media/` 根目录**。根目录的文件名被 `is_safe_id`、GC、`.tiku` 打包、备份四处按「`<uuid>.<ext>`」解释；塞 `xxx.thumb.jpg` 进去，GC 会当陌生文件跳过、打包会漏、还原时会混进媒体清单。放 `media/thumbs/` 子目录，四处逻辑都不用改，丢了还能从原图重建。
+64. **缩略图解码前先读尺寸**。20 MB 的 PNG 可能是两万见方，直接 `image::load_from_memory` 会按 RGBA 吃掉一两个 G。先 `ImageReader::into_dimensions()`，像素超 4000 万就跳过缩略图，列表退回原图。
+65. **快捷键记录要 `Meta` 并入 `Ctrl`，并且用 capture 阶段监听**。Windows 上 `e.key` 会因 Shift 变成大写、`Meta` 与 `Ctrl` 又分两套；不统一规范化，界面写着 `Ctrl+Z` 实际只认 `Cmd+Z`。录制时若走冒泡，主界面的 `Ctrl+Z` / 数字键会同时响应，必须在 capture 阶段 `preventDefault + stopPropagation`，Esc 只取消录制、不关弹窗。
+
+66. **全局热键注册失败不能阻断启动**。`Ctrl+Alt+N` 可能被别的软件占用；`on_shortcut` 返回 Err 时只写日志（`obs::log("warn", …)`），主窗口内的快捷键照常可用。热键回调里要依次 `unminimize → show → set_focus`，只 `set_focus` 对最小化窗口无效（与单实例插件同一个坑）。
+67. **剪贴板图片只在用户点按钮时读**。不做后台监听：复制文字、复制文件时都会误触发。Rust 侧用 `arboard` 拿 RGBA，再用已有的 `image` 编码成 PNG；返回值必须走 `tauri::ipc::Response` 二进制通道，返回 `Vec<u8>` 会被 JSON 展开成数字数组，体积涨数倍。
+68. **冲刺模式不是「错题集 + 时间过滤」的并集，而是交集**：`wrong_count > 0`（还没消化）**且** 近 7 天有 `rating = 'again'` 的日志。只看 `wrong_count` 会把半年前的老错题也翻出来；只看近 7 天日志会把刚答对清零的题再塞回去。日志定位必须带上 `template_ord` 与 `cloze_gid`，否则同一张笔记的另一个模板/填空组会误命中。
+69. **模块统计用一级卡组的 `path` 前缀汇总**，不是 `deck_id = ?`。只按 id 统计会漏掉子卡组（图推的「立体 / 平面」被拆成两个模块）。与限额继承、错题计数共用 `SUBTREE` 口径，改一处要同步其它处。
+70. **编辑器的撤销只认 `view.dispatch` 出来的事务**。从父组件直接换 `doc` prop 会走 `EditorState.create`，`prosemirror-history` 的栈被整个重建——插完图/公式再按 `Ctrl+Z` 就像没反应。插入类动作（剪贴板截图、文件图片、公式）一律在编辑器内部 `dispatch`；改完公式要把焦点 `view.focus()` 还给正文，否则按键落在对话框按钮上，编辑器收不到。
+71. **`Ctrl+Z` 在项目里有两个语境**：复习页是「撤销上一次评分」（只有刚评完才有得撤），编辑器里才是文本/节点级撤销。改快捷键说明时要把两个场景分开写，否则用户会在复习页按 `Ctrl+Z` 期待撤销文字、或在编辑器里期待撤销评分。
+72. **测试临时目录默认删不掉：SQLite 连接没关，Windows 文件被占用**。`drop(conn)` 只是放掉 `MutexGuard`，`Db` 里的 `Mutex<Connection>` 还活着，紧接着的 `remove_dir_all` 会静默失败。曾累积到 2,991 个 `%TEMP%\tiku-*`、约 452 MB。现在测试统一用 `testutil::TempDir`（`Drop` 自动删），`Db` 在 `cfg(test)` 下另带 `cleanup` 路径，`Drop` 时先 `detach` 到内存库让出文件句柄再删目录。两个坑：新增 `temp_db()` 类 helper 记得写 `db.2 = Some(dir.clone())`；清理时写 `remove_dir_all(&dir)` 而不是 `remove_dir_all(dir)`——后者会把守卫移动进函数、当场析构，连接还没关就删，守卫也没机会在作用域结束时重试。

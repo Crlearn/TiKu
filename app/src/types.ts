@@ -207,6 +207,8 @@ export interface BackupEntry {
   media_bytes: number;
   /** 毫秒 */
   created_at: number;
+  /** 快照写完做过完整性校验（旧备份需手动校验） */
+  verified: boolean;
 }
 
 export interface BackupResult {
@@ -656,6 +658,8 @@ export type CsvRole =
   | { role: "deck" }
   | { role: "type" }
   | { role: "tags" }
+  | { role: "group" }
+  | { role: "material" }
   | { role: "field"; name: string };
 
 export interface CsvSnippet {

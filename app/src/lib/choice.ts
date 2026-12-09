@@ -165,7 +165,7 @@ export interface ChoiceConfig {
   analysisInline: boolean;
   /** 每次显示时把选项顺序打乱（默认关；字母跟着选项走） */
   shuffle: boolean;
-  /** 知识卡的附题等卡片级数据；读配置时原样保留，别被默认值吃掉 */
+  /** 一带多的附题等卡片级数据；读配置时原样保留，别被默认值吃掉 */
   [key: string]: unknown;
 }
 
