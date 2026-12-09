@@ -58,6 +58,9 @@ pub struct Source {
     pub format: String,
     pub schema_version: i64,
     pub exported_at_text: Option<String>,
+    /// 解析器想带给用户的非致命提示（agent 制卡稿的「没写答案」之类），
+    /// 会并进预检 plan.notes 在确认框里显示
+    pub notes: Vec<String>,
     decks: Vec<Value>,
     notetypes: Vec<Value>,
     cards: Vec<Value>,
@@ -78,6 +81,7 @@ impl Source {
         decks: Vec<Value>,
         notetypes: Vec<Value>,
         cards: Vec<Value>,
+        notes: Vec<String>,
     ) -> Self {
         Source {
             path,
@@ -85,6 +89,7 @@ impl Source {
             format,
             schema_version,
             exported_at_text,
+            notes,
             decks,
             notetypes,
             cards,
@@ -153,6 +158,7 @@ impl Source {
                 .get("exported_at_text")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
+            notes: Vec::new(),
             decks: take("decks"),
             notetypes: take("notetypes"),
             cards: take("cards"),
@@ -319,7 +325,7 @@ fn preview_text(fields: &Value) -> String {
     s
 }
 
-fn fingerprint(deck_label: &str, fields: &Value) -> String {
+fn fingerprint(deck_label: &str, fields: &Value, config: &Value) -> String {
     let mut items: Vec<(String, String)> = match fields.as_object() {
         Some(map) => map
             .iter()
@@ -336,6 +342,12 @@ fn fingerprint(deck_label: &str, fields: &Value) -> String {
         hasher.update(k.as_bytes());
         hasher.update(b"\x02");
         hasher.update(v.as_bytes());
+    }
+    // 一带多的材料正文在 fields、小题在 config.questions：只看 fields 会把
+    // 「同一段材料、不同小题」误判成重复。空对象不算，普通卡不受影响。
+    if config.as_object().map_or(false, |m| !m.is_empty()) {
+        hasher.update(b"\x03");
+        hasher.update(config.to_string().as_bytes());
     }
     let digest = hasher.finalize();
     digest[..16].iter().map(|b| format!("{b:02x}")).collect()
@@ -400,16 +412,23 @@ fn local_fingerprints(conn: &Connection) -> Result<HashSet<String>, String> {
     let labels = local_deck_labels(conn)?;
     let mut out = HashSet::new();
     let mut stmt = conn
-        .prepare("SELECT fields, deck_id FROM card WHERE deleted = 0")
+        .prepare("SELECT fields, config, deck_id FROM card WHERE deleted = 0")
         .map_err(|e| e.to_string())?;
     let iter = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
         .map_err(|e| e.to_string())?;
     for row in iter {
-        let (raw, deck_id) = row.map_err(|e| e.to_string())?;
+        let (raw, raw_config, deck_id) = row.map_err(|e| e.to_string())?;
         let fields: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let config: Value = serde_json::from_str(&raw_config).unwrap_or(Value::Null);
         let label = labels.get(&deck_id).cloned().unwrap_or_default();
-        out.insert(fingerprint(&label, &fields));
+        out.insert(fingerprint(&label, &fields, &config));
     }
     Ok(out)
 }
@@ -608,6 +627,8 @@ impl<'a> Merger<'a> {
                     .to_string(),
             );
         }
+        // 解析器带来的提示（agent 制卡稿的「没写答案」等）在确认框里一起亮出来
+        plan.notes.extend(source.notes.iter().cloned());
 
         Ok(Merger {
             conn,
@@ -844,7 +865,8 @@ impl<'a> Merger<'a> {
         let label = self.deck_label.get(deck_ext).cloned().unwrap_or_default();
 
         let raw_fields = row.get("fields").cloned().unwrap_or_else(|| json!({}));
-        let fp = fingerprint(&label, &raw_fields);
+        let raw_config = row.get("config").cloned().unwrap_or_else(|| json!({}));
+        let fp = fingerprint(&label, &raw_fields, &raw_config);
         let dup = self.local_fp.contains(&fp) || self.used_fp.contains(&fp);
 
         let slot = self.per_deck.entry(label.clone()).or_insert((0, 0));
@@ -872,6 +894,8 @@ impl<'a> Merger<'a> {
             // 干跑到这里就够了：数字算完，不碰库、也不碰媒体
             let mut ids = HashSet::new();
             media::collect_asset_ids(&raw_fields, &mut ids);
+            // 一带多的小题在 config 里，图片也要一起算进预检
+            media::collect_asset_ids(&raw_config, &mut ids);
             for id in ids {
                 if !self.has_media(&id) {
                     self.missing_media.insert(id);
@@ -901,6 +925,7 @@ impl<'a> Merger<'a> {
         // 图片：包里有就写，没有就记下来（不因为缺图放弃整张卡）
         let mut ids = HashSet::new();
         media::collect_asset_ids(&fields, &mut ids);
+        media::collect_asset_ids(&config, &mut ids);
         for id in ids {
             if !self.has_media(&id) {
                 self.missing_media.insert(id);
@@ -1082,9 +1107,10 @@ pub fn apply_with_media(
 // 目录里已有的导出文件
 // ------------------------------------------------------------
 
-/// 列出 `<dir>/导出/` 下可导入的文件（本程序导出的 JSON、Anki 牌组 `.apkg`），给界面选。
+/// 列出 `<dir>/导出/` 下可导入的文件（本程序导出的 JSON、Anki 牌组 `.apkg`、
+/// agent 制卡稿 `.md` / `.zip` 包），给界面选。
 pub fn list_exports(dir: &Path) -> Vec<crate::portable::PackEntry> {
-    list_files(dir, &["json", "apkg"])
+    list_files(dir, &["json", "apkg", "md", "zip"])
 }
 
 /// `导出/` 目录里的表格文件，给「导入 CSV」向导当快捷来源。
@@ -1216,16 +1242,31 @@ mod tests {
     fn fingerprint_ignores_order_and_whitespace() {
         let a = json!({ "问题": "1+1 等于几？", "答案": "2" });
         let b = json!({ "答案": " 2\n", "问题": "1+1  等于几 ？" });
+        let empty = json!({});
         // 空白被压掉、键序无关 → 同一张卡
         assert_eq!(
-            fingerprint("数学 / 算术", &a),
-            fingerprint("数学 / 算术", &b),
+            fingerprint("数学 / 算术", &a, &empty),
+            fingerprint("数学 / 算术", &b, &empty),
             "字段顺序与空白不该影响指纹"
         );
         // 换了卡组就是另一张卡
         assert_ne!(
-            fingerprint("数学 / 算术", &a),
-            fingerprint("数学 / 几何", &a)
+            fingerprint("数学 / 算术", &a, &empty),
+            fingerprint("数学 / 几何", &a, &empty)
+        );
+        // 一带多：材料相同、小题不同 → 不是同一张卡
+        let q1 = json!({ "questions": [{ "id": "q-1", "kind": "QA", "fields": {} }] });
+        let q2 = json!({ "questions": [{ "id": "q-1", "kind": "QA", "fields": {} },
+                                        { "id": "q-2", "kind": "QA", "fields": {} }] });
+        assert_ne!(
+            fingerprint("数学 / 算术", &a, &q1),
+            fingerprint("数学 / 算术", &a, &q2),
+            "附题不同就该认成两张卡"
+        );
+        // 空 config 与不带 config 的普通卡指纹一致
+        assert_eq!(
+            fingerprint("数学 / 算术", &a, &empty),
+            fingerprint("数学 / 算术", &a, &json!({}))
         );
     }
 

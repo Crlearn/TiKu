@@ -166,6 +166,8 @@ fn collect_media(
         // c.fields 是整份 PM doc，collect_asset_ids 会递归找 `asset:` 引用
         let mut found = std::collections::HashSet::new();
         crate::media::collect_asset_ids(&c.fields, &mut found);
+        // 一带多的附题在 config.questions 里，里面的图同样要带出去
+        crate::media::collect_asset_ids(&c.config, &mut found);
         ids.extend(found);
     }
     let mut sorted: Vec<String> = ids.into_iter().collect();
@@ -305,10 +307,20 @@ pub fn export_apkg(
     )
     .map_err(|e| e.to_string())?;
 
+    // 题型名 → model id：一带多的附题要按自己的题型出卡，
+    // 找不到对应内置题型时退化成问答（附题的 kind 只有 CHOICE / CLOZE / QA）。
+    let mid_by_type: HashMap<String, i64> = notetypes
+        .iter()
+        .map(|n| (n.r#type.clone(), *mid_of.get(&n.id).unwrap_or(&1_000)))
+        .collect();
+
     let tx = ac.unchecked_transaction().map_err(|e| e.to_string())?;
     let now = db::now_ms();
-    for (i, c) in cards.iter().enumerate() {
-        let nid = now + i as i64;
+    let mut nid_seq = now;
+    let mut exported_notes = 0usize;
+    for c in cards.iter() {
+        let nid = nid_seq;
+        nid_seq += 1;
         let mid = *mid_of.get(&c.notetype_id).unwrap_or(&1_000);
         let nt = notetypes.iter().find(|n| n.id == c.notetype_id);
         // fields 是 serde_json::Value（中文字段名数组），抽出名字清单
@@ -333,19 +345,88 @@ pub fn export_apkg(
         } else {
             format!(" {} ", c.tags.join(" "))
         };
+        let deck_name = deck_names.get(&c.deck_id).cloned().unwrap_or_else(|| "导出".into());
+        let did = *did_of.get(&deck_name).unwrap_or(&1);
         tx.execute(
             "INSERT INTO notes (id, mid, tags, flds) VALUES (?1, ?2, ?3, ?4)",
             params![nid, mid, tags, flds.join("\x1f")],
         )
         .map_err(|e| format!("写 note 失败：{e}"))?;
-        let deck_name = deck_names.get(&c.deck_id).cloned().unwrap_or_else(|| "导出".into());
-        let did = *did_of.get(&deck_name).unwrap_or(&1);
-        let ord = 0i64;
         tx.execute(
             "INSERT INTO cards (id, nid, did, ord, queue) VALUES (?1, ?2, ?3, ?4, 0)",
-            params![nid, nid, did, ord],
+            params![nid, nid, did, 0],
         )
         .map_err(|e| format!("写 card 失败：{e}"))?;
+        exported_notes += 1;
+
+        // 一带多的附题：每道导成独立 note，并带上材料正文，否则在 Anki 里没题干可答。
+        // 材料正文与小题题干拼进第一字段；题型按 kind 选对应的 model。
+        let questions = c
+            .config
+            .get("questions")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if questions.is_empty() {
+            continue;
+        }
+        let material = c
+            .fields
+            .get("内容")
+            .map(crate::content::to_marker_source)
+            .unwrap_or_default();
+        let material = material.trim();
+        for q in &questions {
+            let kind = q.get("kind").and_then(|v| v.as_str()).unwrap_or("QA");
+            let type_name = match kind {
+                "CHOICE" => "CHOICE",
+                "CLOZE" => "CLOZE",
+                _ => "QA",
+            };
+            let qmid = *mid_by_type
+                .get(type_name)
+                .or_else(|| mid_by_type.get("QA"))
+                .unwrap_or(&1_000);
+            let qnt = notetypes.iter().find(|n| n.r#type == type_name);
+            let qnames: Vec<String> = qnt
+                .and_then(|n| n.fields.as_array().cloned())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|f| f.get("name").and_then(|v| v.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["问题".to_string(), "答案".to_string()]);
+            let qfields = q.get("fields").and_then(|v| v.as_object());
+            let mut qflds: Vec<String> = qnames
+                .iter()
+                .map(|name| {
+                    let v = qfields.and_then(|m| m.get(name)).cloned().unwrap_or(Value::Null);
+                    let marker = crate::content::to_marker_source(&v);
+                    marker_to_anki_html(&marker, &media_map)
+                })
+                .collect();
+            if let Some(first) = qflds.first_mut() {
+                let prefix = if material.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}<hr id=answer>", marker_to_anki_html(material, &media_map))
+                };
+                *first = format!("{prefix}{first}");
+            }
+            let qnid = nid_seq;
+            nid_seq += 1;
+            tx.execute(
+                "INSERT INTO notes (id, mid, tags, flds) VALUES (?1, ?2, ?3, ?4)",
+                params![qnid, qmid, tags, qflds.join("\x1f")],
+            )
+            .map_err(|e| format!("写附题 note 失败：{e}"))?;
+            tx.execute(
+                "INSERT INTO cards (id, nid, did, ord, queue) VALUES (?1, ?2, ?3, ?4, 0)",
+                params![qnid, qnid, did, 0],
+            )
+            .map_err(|e| format!("写附题 card 失败：{e}"))?;
+            exported_notes += 1;
+        }
     }
     tx.commit().map_err(|e| e.to_string())?;
     drop(ac);
@@ -385,7 +466,7 @@ pub fn export_apkg(
     Ok(ApkgExportResult {
         path: crate::paths::show(&out),
         bytes,
-        cards: cards.len(),
+        cards: exported_notes,
         media: media_map.len(),
         missing_media: missing,
     })
@@ -394,6 +475,7 @@ pub fn export_apkg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn marker_to_html_handles_math_cloze_and_image() {
@@ -492,5 +574,68 @@ mod tests {
         drop(dst_db);
         let _ = fs::remove_dir_all(&src_dir);
         let _ = fs::remove_dir_all(&dst_dir);
+    }
+
+    /// 一带多不能静默丢题：附题要各出一张 note，且带上材料正文才能在 Anki 里作答。
+    #[test]
+    fn export_material_questions_as_separate_notes_with_material() {
+        let dir = temp_root("knowledge");
+        let dbh = db::Db::open(&dir.join("tiku.db")).unwrap();
+        let conn = dbh.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "材料", None).unwrap();
+        let nt: String = conn
+            .query_row("SELECT id FROM notetype WHERE type = 'KNOWLEDGE'", [], |r| r.get(0))
+            .unwrap();
+        let cfg = json!({"questions": [
+            {"id":"q1","kind":"QA","fields":{
+                "问题":"本材料说明了什么", "答案":"镉污染"
+            }},
+            {"id":"q2","kind":"CHOICE","fields":{
+                "题干":"选正确的", "选项":"A. 对\nB. 错", "答案":"A"
+            }}
+        ]});
+        db::create_card_with_config(
+            &conn, &deck.id, &nt,
+            json!({"内容":{"type":"doc","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"材料讲重金属污染"}]}
+            ]}}),
+            vec![], cfg,
+        ).unwrap();
+
+        let out = export_apkg(&conn, &dir, Some(&deck.id)).unwrap();
+        assert_eq!(out.cards, 3, "1 张材料卡 + 2 道附题");
+
+        // 直接读包内的 collection.anki2 核对 note 内容
+        let bytes = fs::read(&out.path).unwrap();
+        let cur = std::io::Cursor::new(bytes);
+        let mut zip = zip::ZipArchive::new(cur).unwrap();
+        let mut f = zip.by_name("collection.anki2").unwrap();
+        let scratch = temp_root("unzip");
+        let p = scratch.path().join("collection.anki2");
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).unwrap();
+        fs::write(&p, &buf).unwrap();
+        drop(f);
+        let ac = Connection::open(&p).unwrap();
+        let mut stmt = ac.prepare("SELECT flds FROM notes").unwrap();
+        let notes: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(notes.len(), 3);
+        let with_material: Vec<&String> = notes
+            .iter()
+            .filter(|n| n.contains("材料讲重金属污染"))
+            .collect();
+        assert_eq!(with_material.len(), 3, "材料卡本身 + 每道附题都要带材料正文");
+        assert!(notes.iter().any(|n| n.contains("镉污染")), "问答附题答案丢了");
+        assert!(notes.iter().any(|n| n.contains("选正确的")), "选择附题题干丢了");
+        drop(stmt);
+        drop(ac);
+
+        drop(conn); drop(dbh);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&scratch);
     }
 }

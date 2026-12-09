@@ -219,7 +219,7 @@ pub fn referenced_ids(conn: &Connection) -> Result<HashSet<String>, String> {
         let fields: serde_json::Value =
             serde_json::from_str(&raw_fields).unwrap_or(serde_json::Value::Null);
         collect_asset_ids(&fields, &mut referenced);
-        // 知识卡的附题存在 config.questions 里，里面的图也算在用：
+        // 一带多的附题存在 config.questions 里，里面的图也算在用：
         // 漏扫会让 GC 把它当孤儿删掉、`.tiku` 也会少带。
         let config: serde_json::Value =
             serde_json::from_str(&raw_config).unwrap_or(serde_json::Value::Null);
@@ -522,7 +522,7 @@ mod tests {
         let conn = db.0.lock().unwrap();
         let nts = crate::db::list_notetypes(&conn).unwrap();
         let nt = nts.iter().find(|n| n.r#type == "KNOWLEDGE").unwrap();
-        let deck = crate::db::create_deck(&conn, "知识卡", None).unwrap();
+        let deck = crate::db::create_deck(&conn, "一带多", None).unwrap();
         let config = serde_json::json!({
             "questions": [{
                 "id": "q1",

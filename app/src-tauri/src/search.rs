@@ -218,10 +218,31 @@ pub fn card_text(fields: &Value, tags: &[String]) -> String {
     text
 }
 
-/// 重建单张卡的索引行（先删后插，天然幂等）。
-pub fn upsert(conn: &Connection, card_id: &str, fields: &Value, tags: &[String]) -> rusqlite::Result<()> {
+/// 一带多的附题文本：只取 `config.questions[].fields`，题型名不进索引
+/// （跟普通卡的题型名不进索引一致），附题的文本跟正文同等可搜。
+fn collect_questions_text(config: &Value, out: &mut String) {
+    if let Some(qs) = config.get("questions").and_then(|v| v.as_array()) {
+        for q in qs {
+            if let Some(f) = q.get("fields") {
+                collect_text(f, out);
+            }
+        }
+    }
+}
+
+/// 重建单张卡的索引行（先删后插，天然幂等）。`config` 传卡的完整配置，
+/// 一带多的附题由此进入索引；普通卡传 `{}` 即可。
+pub fn upsert(
+    conn: &Connection,
+    card_id: &str,
+    fields: &Value,
+    tags: &[String],
+    config: &Value,
+) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM card_fts WHERE card_id = ?1", params![card_id])?;
-    let tokens = index_tokens(&card_text(fields, tags));
+    let mut text = card_text(fields, tags);
+    collect_questions_text(config, &mut text);
+    let tokens = index_tokens(&text);
     if tokens.is_empty() {
         return Ok(());
     }
@@ -232,6 +253,27 @@ pub fn upsert(conn: &Connection, card_id: &str, fields: &Value, tags: &[String])
     Ok(())
 }
 
+/// 从库里读一张卡的 fields / tags / config 再重建索引。
+///
+/// 建卡、改卡、改标签、撤销快照、恢复删除这些写入点统一走这里——
+/// 每个调用点自己传 config 迟早会漏，漏了就是「附题搜不到」且不报错。
+pub fn upsert_card(conn: &Connection, card_id: &str) -> rusqlite::Result<()> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT fields, tags, config FROM card WHERE id = ?1 AND deleted = 0",
+            params![card_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((fields_s, tags_s, config_s)) = row else {
+        return remove(conn, card_id);
+    };
+    let fields: Value = serde_json::from_str(&fields_s).unwrap_or(Value::Null);
+    let tags: Vec<String> = serde_json::from_str(&tags_s).unwrap_or_default();
+    let config: Value = serde_json::from_str(&config_s).unwrap_or_else(|_| serde_json::json!({}));
+    upsert(conn, card_id, &fields, &tags, &config)
+}
+
 pub fn remove(conn: &Connection, card_id: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM card_fts WHERE card_id = ?1", params![card_id])?;
     Ok(())
@@ -240,17 +282,15 @@ pub fn remove(conn: &Connection, card_id: &str) -> rusqlite::Result<()> {
 /// 全量重建。迁移到 v3 与将来换词典时使用，返回重建的卡片数。
 pub fn reindex_all(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute("DELETE FROM card_fts", [])?;
-    let rows: Vec<(String, String, String)> = {
-        let mut stmt = conn.prepare("SELECT id, fields, tags FROM card WHERE deleted = 0")?;
-        let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM card WHERE deleted = 0")?;
+        let it = stmt.query_map([], |r| r.get(0))?;
         it.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (id, fields, tags) in &rows {
-        let f: Value = serde_json::from_str(fields).unwrap_or(Value::Null);
-        let t: Vec<String> = serde_json::from_str(tags).unwrap_or_default();
-        upsert(conn, id, &f, &t)?;
+    for id in &ids {
+        upsert_card(conn, id)?;
     }
-    Ok(rows.len())
+    Ok(ids.len())
 }
 
 fn run_match(
@@ -521,6 +561,51 @@ mod tests {
         assert!(f.wrong_only);
         assert!(!f.suspended_only);
         assert!(notes.is_empty());
+    }
+
+    /// 一带多的附题跟正文同等可搜：卡正文里没有的词，只写在附题里也要命中。
+    #[test]
+    fn questions_are_indexed_and_searchable() {
+        let dir = crate::testutil::TempDir::new("tiku-fts-questions");
+        let dbh = crate::db::Db::open(&dir.path().join("tiku.db")).unwrap();
+        let conn = dbh.0.lock().unwrap();
+        let deck = crate::db::create_deck(&conn, "材料组", None).unwrap();
+        let nt = crate::db::list_notetypes(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.r#type == "KNOWLEDGE")
+            .expect("内置一带多题型");
+        let cfg = serde_json::json!({
+            "questions": [{
+                "id": "q1", "kind": "QA",
+                "fields": {"问题": "这道小题问的是鸩毒?", "答案": "答案是镉污染"}
+            }]
+        });
+        let id = crate::db::create_card_with_config(
+            &conn,
+            &deck.id,
+            &nt.id,
+            serde_json::json!({"内容": "材料正文只讲水文"}),
+            vec![],
+            cfg,
+        )
+        .unwrap();
+
+        // 索引行里确实有附题词，没有正文词以外的漏网
+        let tokens: String = conn
+            .query_row(
+                "SELECT tokens FROM card_fts WHERE card_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(tokens.contains("镉"), "附题答案没进索引：{tokens}");
+        assert!(tokens.contains("鸩"), "附题题干没进索引：{tokens}");
+
+        let hit = search(&conn, "镉污染", &CardFilter::default(), 10).unwrap();
+        assert!(hit.cards.iter().any(|c| c.id == id), "搜不到只写在附题里的词");
+        let miss = search(&conn, "不存在的词xyzzy", &CardFilter::default(), 10).unwrap();
+        assert!(miss.cards.is_empty());
     }
 
     #[test]

@@ -469,6 +469,7 @@ fn build_source(path: &Path, questions: &[Question], deck: &str, tag: Option<&st
         decks,
         notes,
         cards,
+        Vec::new(),
     )
 }
 

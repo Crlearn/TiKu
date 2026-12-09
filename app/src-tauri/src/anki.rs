@@ -65,7 +65,8 @@ const FORMAT: &str = "anki-apkg";
 ///
 /// 不碰库，只在内存里算 id、记账；真正写盘由 [`MediaStore::flush`] 一次做，
 /// 失败时 [`MediaStore::rollback`] 把这次写的全删掉。
-struct MediaStore {
+/// agent 制卡稿包（`.zip`）也复用同一套：内容寻址、预检/执行 id 一致。
+pub(crate) struct MediaStore {
     dir: PathBuf,
     /// 内容 sha256 → 本机已有的 asset id（导入前扫一遍媒体目录建起来）
     by_hash: HashMap<String, String>,
@@ -91,7 +92,7 @@ struct MediaStore {
 }
 
 impl MediaStore {
-    fn new(dir: &Path) -> Self {
+    pub(crate) fn new(dir: &Path) -> Self {
         let mut by_hash = HashMap::new();
         // 先把本机已有媒体按内容建索引：别的地方粘贴进来的同名图用的是随机 uuid，
         // 只有比内容才知道是同一张。
@@ -123,7 +124,7 @@ impl MediaStore {
     }
 
     /// 把包里 `media` 映射与解出来的文件对上号。
-    fn index(&mut self, root: &Path, map: Vec<(String, String)>) {
+    pub(crate) fn index(&mut self, root: &Path, map: Vec<(String, String)>) {
         self.total = map.len();
         for (num, name) in map {
             let path = root.join(&num);
@@ -140,7 +141,7 @@ impl MediaStore {
         }
     }
 
-    fn resolve(&mut self, name: &str) -> Option<String> {
+    pub(crate) fn resolve(&mut self, name: &str) -> Option<String> {
         if let Some(hit) = self.cache.get(name) {
             return hit.clone();
         }
@@ -184,11 +185,11 @@ impl MediaStore {
     }
 
     /// 执行时才会出现、但预检时还不在磁盘上的 id。
-    fn assumed(&self) -> HashSet<String> {
+    pub(crate) fn assumed(&self) -> HashSet<String> {
         self.cache.values().flatten().cloned().collect()
     }
 
-    fn flush(&mut self) -> Result<(), String> {
+    pub(crate) fn flush(&mut self) -> Result<(), String> {
         fs::create_dir_all(&self.dir).map_err(|e| format!("建媒体目录失败：{e}"))?;
         // 先克隆一份清单，循环里还要往 created 里写
         let pending = std::mem::take(&mut self.pending);
@@ -210,10 +211,27 @@ impl MediaStore {
     }
 
     /// 失败回滚：把这次新落的媒体文件删掉，别留孤儿图。
-    fn rollback(&mut self) {
+    pub(crate) fn rollback(&mut self) {
         for path in self.created.drain(..) {
             let _ = fs::remove_file(path);
         }
+    }
+
+    /// （成功解析的、要新增的、复用的、不支持的）四个计数，给预检 plan 用。
+    /// 解析失败（包里缺、非图片）的条目不计入成功数。
+    pub(crate) fn stats(&self) -> (usize, usize, usize, usize) {
+        let resolved = self.cache.values().filter(|v| v.is_some()).count();
+        (
+            resolved,
+            self.fresh.len(),
+            self.reused,
+            self.unsupported.len(),
+        )
+    }
+
+    /// 这次真正落盘的文件数（执行完才有意义）
+    pub(crate) fn created_count(&self) -> usize {
+        self.created.len()
     }
 }
 
@@ -598,6 +616,7 @@ impl Pack {
             decks,
             note_rows,
             cards,
+            Vec::new(),
         );
 
         Ok(Lowered {
@@ -1010,15 +1029,16 @@ fn decorate(out: &mut Outcome, low: &Lowered, store: &MediaStore) {
 // 临时目录
 // ------------------------------------------------------------
 
-struct Scratch(PathBuf);
+/// 用完即删的临时目录。`.apkg` 与 agent 制卡稿包的解包共用。
+pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(tag: &str) -> Result<Self, String> {
+    pub(crate) fn new(tag: &str) -> Result<Self, String> {
         let dir = std::env::temp_dir().join(format!("tiku-{tag}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).map_err(|e| format!("建临时目录失败（{}）：{e}", dir.display()))?;
         Ok(Scratch(dir))
     }
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }

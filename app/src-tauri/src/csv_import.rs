@@ -4,8 +4,11 @@
 //! 所以这里不做任何「猜」，只做三件事：
 //!
 //! 1. 解析：BOM、CRLF、引号内逗号与换行、分隔符嗅探
-//! 2. 映射：每一列由用户指定角色 —— 卡组 / 类型 / 标签 / 字段 / 忽略
+//! 2. 映射：每一列由用户指定角色 —— 卡组 / 类型 / 标签 / 材料组 / 材料 / 字段 / 忽略
 //! 3. 摊成 `importer::Source`，去重、卡组合并、整批事务全部白拿
+//!
+//! 平铺单题是一行一张卡；映射了「材料组」后，同组多行会合并成一张「一带多」，
+//! 材料只写一次、每行按字段名落成一道小题（放 `card.config.questions`）。
 //!
 //! 标记载荷（`$x$`、`$$x$$`、`![alt](asset:id)`、`{{c1::答案}}`）会还原成
 //! 对应的节点，所以「导出 CSV → 改内容 → 导回来」能闭环。拍平的是样式
@@ -48,6 +51,10 @@ pub enum Role {
     Type,
     /// 标签，空格 / 逗号 / 顿号分隔
     Tags,
+    /// 材料组：组号非空的行合并成一张「一带多」，同组多行各是一道小题
+    Group,
+    /// 材料正文（一带多的「内容」），只取同组第一段非空的
+    Material,
     /// 正文字段。`name` 为空时退回列名
     Field {
         #[serde(default)]
@@ -188,6 +195,8 @@ pub fn to_source(path: &Path, map: &Mapping) -> Result<Source, String> {
     let deck_col = cols.iter().position(|r| matches!(r, Role::Deck));
     let type_col = cols.iter().position(|r| matches!(r, Role::Type));
     let tags_col = cols.iter().position(|r| matches!(r, Role::Tags));
+    let group_col = cols.iter().position(|r| matches!(r, Role::Group));
+    let material_col = cols.iter().position(|r| matches!(r, Role::Material));
 
     let mut field_cols: Vec<(usize, String)> = Vec::new();
     for (i, role) in cols.iter().enumerate() {
@@ -207,7 +216,9 @@ pub fn to_source(path: &Path, map: &Mapping) -> Result<Source, String> {
         }
         field_cols.push((i, label));
     }
-    if field_cols.is_empty() {
+    // 材料组可以只有材料正文、小题全空（导入后就是一段纯材料），
+    // 没有材料组列时字段才是必需的。
+    if field_cols.is_empty() && group_col.is_none() {
         return Err("至少要把一列映射成字段，否则导入的卡片没有内容".to_string());
     }
 
@@ -229,9 +240,73 @@ pub fn to_source(path: &Path, map: &Mapping) -> Result<Source, String> {
     let mut note_index: HashMap<(String, String), String> = HashMap::new();
     let mut cards: Vec<Value> = Vec::new();
     let tag = short_hash(&path.to_string_lossy());
+    // (卡组 id, 组号) → 卡片在 cards 里的下标；同组多行合并成一张「一带多」
+    let mut groups: HashMap<(String, String), usize> = HashMap::new();
 
     for (row_no, row) in data.iter().enumerate() {
         let cell = |i: usize| row.get(i).map(String::as_str).unwrap_or("");
+
+        let deck_raw = deck_col.map(cell).unwrap_or("").trim();
+        let parts = deck_parts(if deck_raw.is_empty() {
+            default_deck
+        } else {
+            deck_raw
+        });
+        let deck_id = decks.ensure(&parts);
+
+        let tags: Vec<String> = tags_col
+            .map(cell)
+            .map(split_tags)
+            .unwrap_or_default();
+
+        // 组号非空 → 这一行属于某张「一带多」：新材料组就建卡，已出现过就续小题。
+        // 不同卡组的同名组号不合并，所以键里带 deck_id。
+        let group_raw = group_col.map(cell).unwrap_or("").trim();
+        if !group_raw.is_empty() {
+            let key = (deck_id.clone(), group_raw.to_string());
+            let idx = match groups.get(&key) {
+                Some(i) => *i,
+                None => {
+                    let notetype_id = knowledge_note(&mut note_index, &mut notes, &tag);
+                    cards.push(json!({
+                        "id": format!("csv-card:{tag}:g{}", groups.len()),
+                        "deck_id": deck_id,
+                        "notetype_id": notetype_id,
+                        "fields": {},
+                        "tags": [],
+                        "config": { "questions": [] },
+                    }));
+                    let i = cards.len() - 1;
+                    groups.insert(key, i);
+                    i
+                }
+            };
+
+            // 材料只取同组第一段非空的，避免重复组号行把正文覆盖掉
+            if let Some(col) = material_col {
+                let raw = cell(col).trim();
+                if !raw.is_empty() && cards[idx]["fields"].get("内容").is_none() {
+                    cards[idx]["fields"]["内容"] = marker_to_doc(raw, false);
+                }
+            }
+            // 标签取并集
+            if let Some(arr) = cards[idx]["tags"].as_array_mut() {
+                for t in &tags {
+                    if !arr.iter().any(|x| x.as_str() == Some(t.as_str())) {
+                        arr.push(json!(t));
+                    }
+                }
+            }
+            // 这一行的小题：字段名决定归属，选项非空就是选择题
+            if let Some(mut q) = question_of(&field_cols, row) {
+                let arr = cards[idx]["config"]["questions"]
+                    .as_array_mut()
+                    .expect("材料组的 questions 一定是数组");
+                q["id"] = json!(format!("q-{}", arr.len() + 1));
+                arr.push(q);
+            }
+            continue;
+        }
 
         let type_label = type_col.map(cell).unwrap_or("").trim();
         let type_name = if type_label.is_empty() {
@@ -240,6 +315,13 @@ pub fn to_source(path: &Path, map: &Mapping) -> Result<Source, String> {
             type_label.to_string()
         };
         let ty = notetype_type(&type_name);
+        // 类型写了「一带多 / 材料题」却没有组号，就无从合并成一张卡
+        if ty == "KNOWLEDGE" {
+            return Err(format!(
+                "第 {} 行类型是「{type_name}」，但没有填「材料组」组号；同组每行请填同一个组号，并把一列映射成「材料组」",
+                row_no + usize::from(map.has_header) + 1
+            ));
+        }
         let cloze = ty == "CLOZE";
 
         let mut fields = Map::new();
@@ -271,19 +353,6 @@ pub fn to_source(path: &Path, map: &Mapping) -> Result<Source, String> {
         }
         let notetype_id = note_index[&(type_name.clone(), ty.to_string())].clone();
 
-        let deck_raw = deck_col.map(cell).unwrap_or("").trim();
-        let parts = deck_parts(if deck_raw.is_empty() {
-            default_deck
-        } else {
-            deck_raw
-        });
-        let deck_id = decks.ensure(&parts);
-
-        let tags: Vec<String> = tags_col
-            .map(cell)
-            .map(split_tags)
-            .unwrap_or_default();
-
         cards.push(json!({
             "id": format!("csv-card:{tag}:{row_no}"),
             "deck_id": deck_id,
@@ -307,6 +376,7 @@ pub fn to_source(path: &Path, map: &Mapping) -> Result<Source, String> {
         decks.rows,
         notes,
         cards,
+        Vec::new(),
     ))
 }
 
@@ -566,9 +636,12 @@ fn role_of_header(name: &str) -> Role {
         "卡组" | "牌组" | "卡组路径" => Role::Deck,
         "类型" | "题型" | "笔记类型" => Role::Type,
         "标签" | "tag" | "tags" => Role::Tags,
-        // 导出附带的进度列，导回来只会覆盖本地进度，默认不导
+        "材料组" | "材料分组" | "题组" => Role::Group,
+        "材料" | "材料正文" | "大题干" => Role::Material,
+        // 导出附带的进度列，导回来只会覆盖本地进度，默认不导；
+        // 题号只用来给人看，材料组按「组号」合并，行内序号不参与建卡
         "状态" | "到期" | "间隔" | "间隔(天)" | "错误次数" | "复习次数" | "创建" | "更新"
-        | "难度" | "评分" => Role::Ignore,
+        | "难度" | "评分" | "题号" | "序号" => Role::Ignore,
         _ if lower == "deck" => Role::Deck,
         _ if lower == "type" || lower == "notetype" => Role::Type,
         _ if t.is_empty() => Role::Ignore,
@@ -590,6 +663,8 @@ pub(crate) fn notetype_type(name: &str) -> &'static str {
         "CHOICE"
     } else if name.contains("正反面") || name.contains("笔记") || lower == "note" {
         "NOTE"
+    } else if name.contains("一带多") || name.contains("材料题") || lower == "knowledge" {
+        "KNOWLEDGE"
     } else {
         "QA"
     }
@@ -643,6 +718,100 @@ fn short_hash(s: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(s.as_bytes());
     digest[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 「一带多」的题型定义：正文只有「内容」一个字段，小题放 `card.config.questions`。
+///
+/// 名字和字段与内置题型一致，CSV 的严格模式（同名同字段复用）会直接挂到本机
+/// 那张「一带多」上，不会另建一个「一带多（CSV）」。
+fn knowledge_note(
+    note_index: &mut HashMap<(String, String), String>,
+    notes: &mut Vec<Value>,
+    tag: &str,
+) -> String {
+    let key = ("一带多".to_string(), "KNOWLEDGE".to_string());
+    if let Some(id) = note_index.get(&key) {
+        return id.clone();
+    }
+    let id = format!("csv-note:{tag}:KNOWLEDGE:一带多");
+    note_index.insert(key, id.clone());
+    notes.push(json!({
+        "id": id,
+        "name": "一带多",
+        "type": "KNOWLEDGE",
+        "fields": [{ "name": "内容", "order": 0 }],
+        "templates": [{ "name": "卡片 1", "front": "{{内容}}", "back": "{{内容}}" }],
+    }));
+    id
+}
+
+/// 材料组的一行 → 一道小题。
+///
+/// 字段名决定内容归属：题干 / 问题 / 内容 / 题目 → 题干，选项 → 选项，
+/// 答案 → 答案，解析 → 解析；选项非空即选择题，含 `{{c` 标记即填空，否则问答。
+fn question_of(field_cols: &[(usize, String)], row: &[String]) -> Option<Value> {
+    let get = |i: usize| row.get(i).map(String::as_str).unwrap_or("").trim();
+    let mut stem = String::new();
+    let mut options = String::new();
+    let mut answer = String::new();
+    let mut analysis = String::new();
+    for (col, name) in field_cols {
+        let raw = get(*col);
+        if raw.is_empty() {
+            continue;
+        }
+        match name.as_str() {
+            "题干" | "问题" | "内容" | "题目" => {
+                if stem.is_empty() {
+                    stem = raw.to_string();
+                }
+            }
+            "选项" => options = raw.to_string(),
+            "答案" | "正确答案" => answer = raw.to_string(),
+            "解析" | "分析" => analysis = raw.to_string(),
+            _ => {
+                if stem.is_empty() {
+                    stem = raw.to_string();
+                }
+            }
+        }
+    }
+    if stem.is_empty() && options.is_empty() && answer.is_empty() {
+        return None;
+    }
+
+    let kind = if !options.is_empty() {
+        "CHOICE"
+    } else if stem.contains("{{c") {
+        "CLOZE"
+    } else {
+        "QA"
+    };
+    let mut fields = Map::new();
+    match kind {
+        "CHOICE" => {
+            put_marker(&mut fields, "题干", &stem, false);
+            put_marker(&mut fields, "选项", &options, false);
+            put_marker(&mut fields, "答案", &answer, false);
+            put_marker(&mut fields, "解析", &analysis, false);
+        }
+        "CLOZE" => {
+            put_marker(&mut fields, "内容", &stem, true);
+            put_marker(&mut fields, "解析", &analysis, false);
+        }
+        _ => {
+            put_marker(&mut fields, "问题", &stem, false);
+            put_marker(&mut fields, "答案", &answer, false);
+            put_marker(&mut fields, "解析", &analysis, false);
+        }
+    }
+    Some(json!({ "id": "", "kind": kind, "fields": fields }))
+}
+
+fn put_marker(fields: &mut Map<String, Value>, name: &str, s: &str, cloze: bool) {
+    if !s.trim().is_empty() {
+        fields.insert(name.to_string(), marker_to_doc(s, cloze));
+    }
 }
 
 // ------------------------------------------------------------
@@ -1043,6 +1212,9 @@ mod tests {
         assert_eq!(role_of_header("卡组"), Role::Deck);
         assert_eq!(role_of_header("类型"), Role::Type);
         assert_eq!(role_of_header("标签"), Role::Tags);
+        assert_eq!(role_of_header("材料组"), Role::Group);
+        assert_eq!(role_of_header("材料"), Role::Material);
+        assert_eq!(role_of_header("题号"), Role::Ignore);
         assert_eq!(role_of_header("状态"), Role::Ignore);
         assert_eq!(role_of_header("间隔(天)"), Role::Ignore);
         assert_eq!(
@@ -1275,6 +1447,78 @@ mod tests {
     }
 
     #[test]
+    fn material_group_merges_rows_into_one_knowledge_card() {
+        let body = "卡组,类型,标签,材料组,材料,题号,题干,选项,答案,解析\n\
+                    资料,一带多,资料 公考,G1,【材料】GDP 5.6 万亿,1,增速多少？,,5.2%,直接读\n\
+                    资料,一带多,公考,G1,,2,下列说法正确？,\"A. 对\nB. 错\",A,逐项看\n\
+                    资料,一带多,,G1,,3,约为 {{c1::5.6}} 万亿。,,,题干即答案\n";
+        let p = write_tmp("group.csv", body);
+        let map = Mapping {
+            delimiter: ",".to_string(),
+            has_header: true,
+            columns: vec![
+                Role::Deck,
+                Role::Type,
+                Role::Tags,
+                Role::Group,
+                Role::Material,
+                Role::Ignore,
+                Role::Field { name: "题干".into() },
+                Role::Field { name: "选项".into() },
+                Role::Field { name: "答案".into() },
+                Role::Field { name: "解析".into() },
+            ],
+            default_deck: None,
+            default_notetype: None,
+        };
+        let src = to_source(&p, &map).unwrap();
+        let (_, notes, cards) = src.parts();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["name"], "一带多");
+        assert_eq!(notes[0]["type"], "KNOWLEDGE");
+        assert_eq!(cards.len(), 1, "同组三行应合并成一张卡");
+
+        let card = &cards[0];
+        let material = serde_json::to_string(&card["fields"]["内容"]).unwrap();
+        assert!(material.contains("GDP 5.6 万亿"), "{material}");
+        let qs = card["config"]["questions"].as_array().unwrap();
+        assert_eq!(qs.len(), 3, "{qs:?}");
+        assert_eq!(qs[0]["kind"], "QA");
+        assert_eq!(qs[1]["kind"], "CHOICE");
+        assert_eq!(qs[2]["kind"], "CLOZE");
+        assert_eq!(qs[1]["id"], "q-2");
+        // 标签取并集
+        let tags = card["tags"].as_array().unwrap();
+        assert!(tags.iter().any(|t| t.as_str() == Some("资料")), "{tags:?}");
+        assert!(tags.iter().any(|t| t.as_str() == Some("公考")), "{tags:?}");
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn material_notetype_without_group_is_rejected() {
+        let body = "卡组,类型,材料,题干\nA,一带多,材料正文,Q\n";
+        let p = write_tmp("nogroup.csv", body);
+        let map = Mapping {
+            delimiter: ",".to_string(),
+            has_header: true,
+            columns: vec![
+                Role::Deck,
+                Role::Type,
+                Role::Material,
+                Role::Field { name: "题干".into() },
+            ],
+            default_deck: None,
+            default_notetype: None,
+        };
+        let err = match to_source(&p, &map) {
+            Err(e) => e,
+            Ok(_) => panic!("一带多没有组号却建出了源"),
+        };
+        assert!(err.contains("材料组"), "{err}");
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
     fn duplicate_field_names_are_kept_apart() {
         let body = "卡组,正面,正面\nA,1,2\n";
         let p = write_tmp("d.csv", body);
@@ -1404,6 +1648,39 @@ mod tests {
         // 勾「保留两份」就真的写进去
         let twice = import(&conn, &p, &map, true).unwrap();
         assert_eq!(twice.report.cards_added, 2);
+
+        drop(conn);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn same_material_with_different_questions_are_two_cards() {
+        // 两组的材料正文一模一样，只有小题不同：指纹必须带上 config，
+        // 否则第二组会被当成第一组的重复直接跳过。
+        let body = "卡组,类型,材料组,材料,题干,答案\n\
+                    材料库,一带多,G1,同一段材料,Q1,A1\n\
+                    材料库,一带多,G2,同一段材料,Q2,A2\n";
+        let p = write_tmp("twogroups.csv", body);
+        let map = map_of(vec![
+            Role::Deck,
+            Role::Type,
+            Role::Group,
+            Role::Material,
+            Role::Field { name: "题干".into() },
+            Role::Field { name: "答案".into() },
+        ]);
+
+        let (db, dir) = temp_db();
+        let conn = db.0.lock().unwrap();
+
+        let out = import(&conn, &p, &map, false).unwrap();
+        assert_eq!(out.report.cards_added, 2, "材料相同、小题不同应是两张卡");
+
+        let again = import(&conn, &p, &map, false).unwrap();
+        assert_eq!(again.report.cards_added, 0);
+        assert_eq!(again.report.cards_skipped, 2);
 
         drop(conn);
         drop(db);

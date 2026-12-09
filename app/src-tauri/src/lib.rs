@@ -1,3 +1,4 @@
+mod agent_import;
 mod anki;
 mod anki_export;
 mod anki_html;
@@ -185,6 +186,7 @@ pub fn run() {
             commands::detect_sync_dirs,
             commands::backup_now,
             commands::list_backups,
+            commands::verify_backup,
             commands::export_data,
             commands::write_text_file,
             commands::export_preview,

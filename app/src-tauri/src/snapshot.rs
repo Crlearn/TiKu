@@ -9,7 +9,6 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::db;
 use crate::search;
@@ -305,9 +304,7 @@ pub fn restore_cards(
 
         let tag_names: Vec<String> = serde_json::from_str(&c.tags).unwrap_or_default();
         if c.deleted == 0 {
-            let fields: serde_json::Value =
-                serde_json::from_str(&c.fields).unwrap_or_else(|_| json!({}));
-            search::upsert(&tx, &c.id, &fields, &tag_names).map_err(|e| e.to_string())?;
+            search::upsert_card(&tx, &c.id).map_err(|e| e.to_string())?;
         } else {
             search::remove(&tx, &c.id).map_err(|e| e.to_string())?;
         }

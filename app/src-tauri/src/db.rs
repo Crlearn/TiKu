@@ -266,15 +266,32 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         conn.pragma_update(None, "user_version", 13)?;
     }
     if version < 14 {
-        // 知识卡：正文必填，附题存在 card.config.questions（选择/填空/问答，可多道）。
+        // 一带多：正文必填，附题存在 card.config.questions（选择/填空/问答，可多道）。
         // 固定 id + OR IGNORE，老库补种与新库 seed 走同一条路，重复执行不会建出两张。
         seed_knowledge_notetype(conn)?;
         conn.pragma_update(None, "user_version", 14)?;
     }
+    if version < 15 {
+        // 「知识卡」更名为「一带多」：一卡带多题，名字更贴近实际用法。
+        // 只改内置那张（固定 id），用户自建题型或已改过名的不动。
+        rename_knowledge_notetype(conn)?;
+        conn.pragma_update(None, "user_version", 15)?;
+    }
     Ok(())
 }
 
-/// v13 → v14：给老库补一张内置「知识卡」题型。
+/// v14 → v15：把内置「知识卡」改名为「一带多」。
+fn rename_knowledge_notetype(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE notetype
+         SET name = '一带多', updated_at = ?1
+         WHERE id = '00000000-0000-0000-0000-000000000005' AND name = '知识卡'",
+        params![now_ms()],
+    )?;
+    Ok(())
+}
+
+/// v13 → v14：给老库补一张内置「一带多」题型（原名知识卡）。
 ///
 /// 基线 `notetype.type` 上有 CHECK，只认老四种，SQLite 又改不了约束，
 /// 所以老库得走一次「建新表 → 拷行 → DROP → RENAME」（v9 同一套路）：
@@ -318,7 +335,7 @@ fn seed_knowledge_notetype(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO notetype
              (id, name, type, fields, templates, created_at, updated_at)
-         VALUES ('00000000-0000-0000-0000-000000000005', '知识卡', 'KNOWLEDGE', ?1, ?2, ?3, ?3)",
+         VALUES ('00000000-0000-0000-0000-000000000005', '一带多', 'KNOWLEDGE', ?1, ?2, ?3, ?3)",
         params![
             r#"[{"name":"内容","order":0}]"#,
             r#"[{"name":"Card 1","front":"{{内容}}","back":"{{内容}}"}]"#,
@@ -879,7 +896,7 @@ fn seed_notetypes(conn: &Connection) -> rusqlite::Result<()> {
         ),
         (
             "00000000-0000-0000-0000-000000000005",
-            "知识卡",
+            "一带多",
             "KNOWLEDGE",
             r#"[{"name":"内容","order":0}]"#,
             r#"[{"name":"Card 1","front":"{{内容}}","back":"{{内容}}"}]"#,
@@ -1611,7 +1628,7 @@ pub(crate) fn insert_card_row(
     for ord in &ords {
         insert_review_units(conn, id, *ord, &gids, now)?;
     }
-    search::upsert(conn, id, fields, &tags.to_vec())?;
+    search::upsert_card(conn, id)?;
     Ok(())
 }
 
@@ -1875,14 +1892,13 @@ fn revive_card(
     id: &str,
     _notetype_id: &str,
     fields: &str,
-    tags: &str,
+    _tags: &str,
     _now: i64,
 ) -> rusqlite::Result<()> {
     let fields_v: serde_json::Value =
         serde_json::from_str(fields).unwrap_or(serde_json::Value::Null);
-    let tags_v: Vec<String> = serde_json::from_str(tags).unwrap_or_default();
     sync_review_units(conn, id, &fields_v)?;
-    crate::search::upsert(conn, id, &fields_v, &tags_v)?;
+    crate::search::upsert_card(conn, id)?;
     Ok(())
 }
 
@@ -2035,7 +2051,7 @@ fn update_card_inner(
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     sync_review_units(&tx, id, &fields)?;
-    search::upsert(&tx, id, &fields, &tags)?;
+    search::upsert_card(&tx, id)?;
     tx.commit()?;
     Ok(())
 }
@@ -2268,7 +2284,7 @@ pub fn add_tags(conn: &Connection, ids: &[String], tags: &[String]) -> rusqlite:
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((tags_json, fields_json)) = row else {
+        let Some((tags_json, _fields_json)) = row else {
             continue;
         };
         let mut current: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
@@ -2282,14 +2298,12 @@ pub fn add_tags(conn: &Connection, ids: &[String], tags: &[String]) -> rusqlite:
             // 标签全都有，不写库也不重建索引
             continue;
         }
-        let fields: serde_json::Value =
-            serde_json::from_str(&fields_json).unwrap_or(serde_json::Value::Null);
         let merged = serde_json::to_string(&current).unwrap_or_else(|_| "[]".into());
         tx.execute(
             "UPDATE card SET tags = ?1, updated_at = ?2 WHERE id = ?3",
             params![merged, now, id],
         )?;
-        search::upsert(&tx, id, &fields, &current)?;
+        search::upsert_card(&tx, id)?;
         n += 1;
     }
     tx.commit()?;
@@ -2523,7 +2537,7 @@ pub fn rename_tag(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<u
     }
     let targets = cards_with_tag(&tx, &old)?;
     let mut n = 0;
-    for (id, tags_json, fields_json) in targets {
+    for (id, tags_json, _fields_json) in targets {
         let mut tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
         let mut next: Vec<String> = Vec::with_capacity(tags.len());
         for t in tags.drain(..) {
@@ -2533,14 +2547,12 @@ pub fn rename_tag(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<u
                 next.push(t);
             }
         }
-        let fields: serde_json::Value =
-            serde_json::from_str(&fields_json).unwrap_or(serde_json::Value::Null);
         let merged = serde_json::to_string(&next).unwrap_or_else(|_| "[]".into());
         tx.execute(
             "UPDATE card SET tags = ?1, updated_at = ?2 WHERE id = ?3",
             params![merged, now, id],
         )?;
-        search::upsert(&tx, &id, &fields, &next)?;
+        search::upsert_card(&tx, &id)?;
         n += 1;
     }
     tx.commit()?;
@@ -2563,17 +2575,15 @@ pub fn delete_tag(conn: &Connection, tag: &str) -> rusqlite::Result<usize> {
     )?;
     let targets = cards_with_tag(&tx, &tag)?;
     let mut n = 0;
-    for (id, tags_json, fields_json) in targets {
+    for (id, tags_json, _fields_json) in targets {
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
         let next: Vec<String> = tags.into_iter().filter(|t| *t != tag).collect();
-        let fields: serde_json::Value =
-            serde_json::from_str(&fields_json).unwrap_or(serde_json::Value::Null);
         let merged = serde_json::to_string(&next).unwrap_or_else(|_| "[]".into());
         tx.execute(
             "UPDATE card SET tags = ?1, updated_at = ?2 WHERE id = ?3",
             params![merged, now, id],
         )?;
-        search::upsert(&tx, &id, &fields, &next)?;
+        search::upsert_card(&tx, &id)?;
         n += 1;
     }
     tx.commit()?;
@@ -2596,19 +2606,17 @@ pub fn delete_tags(conn: &Connection, names: &[String]) -> rusqlite::Result<usiz
             "UPDATE tag SET deleted = 1, updated_at = ?1 WHERE name = ?2 AND deleted = 0",
             params![now, tag],
         )?;
-        for (id, tags_json, fields_json) in cards_with_tag(&tx, &tag)? {
+        for (id, tags_json, _fields_json) in cards_with_tag(&tx, &tag)? {
             // 同一张卡在多个标签里出现时，第二遍读到的 tags_json 已经是摘过一遍的，
             // 再 filter 是幂等的；但 FTS 要以最后一次的结果为准，所以每遍都重取。
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
             let next: Vec<String> = tags.into_iter().filter(|t| *t != tag).collect();
-            let fields: serde_json::Value =
-                serde_json::from_str(&fields_json).unwrap_or(serde_json::Value::Null);
             let merged = serde_json::to_string(&next).unwrap_or_else(|_| "[]".into());
             tx.execute(
                 "UPDATE card SET tags = ?1, updated_at = ?2 WHERE id = ?3",
                 params![merged, now, id],
             )?;
-            search::upsert(&tx, &id, &fields, &next)?;
+            search::upsert_card(&tx, &id)?;
             touched.insert(id);
         }
     }
@@ -2629,7 +2637,6 @@ pub fn duplicate_card(conn: &Connection, id: &str) -> rusqlite::Result<String> {
     let sort_key = key_after(card_max_key(conn, &deck_id)?.as_deref());
 
     let fields_val: serde_json::Value = serde_json::from_str(&fields).unwrap_or_default();
-    let tags_val: Vec<String> = serde_json::from_str(&tags).unwrap_or_default();
     let gids = review_gids(conn, &notetype_id, &fields_val)?;
     let ords = template_ords(conn, &notetype_id)?;
 
@@ -2642,7 +2649,7 @@ pub fn duplicate_card(conn: &Connection, id: &str) -> rusqlite::Result<String> {
         insert_review_units(conn, &new_id, *ord, &gids, now)?;
     }
 
-    search::upsert(conn, &new_id, &fields_val, &tags_val)?;
+    search::upsert_card(conn, &new_id)?;
 
     Ok(new_id)
 }
@@ -2811,6 +2818,34 @@ mod tests {
         assert!(types.contains(&"CLOZE"), "CLOZE 类型缺失: {types:?}");
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v14 → v15：内置「知识卡」要改名为「一带多」。
+    #[test]
+    fn migration_v15_renames_builtin_knowledge_notetype() {
+        let dir = crate::testutil::TempDir::new("tiku-mig-v15");
+        let path = dir.join("tiku.db");
+        {
+            let db = Db::open(&path).unwrap();
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "UPDATE notetype SET name = '知识卡'
+                 WHERE id = '00000000-0000-0000-0000-000000000005'",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 14).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let conn = db.0.lock().unwrap();
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM notetype WHERE id = '00000000-0000-0000-0000-000000000005'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "一带多");
     }
 
     /// v5 → v6：字段名中文化时，模板和存量卡片必须一起改，

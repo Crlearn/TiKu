@@ -780,6 +780,7 @@ fn build_source(conn: &Connection, req: &IngestRequest) -> Result<(Source, Strin
             "tags": tags,
             "config": {},
         })],
+        Vec::new(),
     );
     Ok((source, parts.join(" / ")))
 }

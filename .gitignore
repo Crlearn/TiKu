@@ -10,6 +10,8 @@ data/
 app/_verify/*.png
 app/_verify/*.json
 app/_verify/*.log
+# CDP 走查用的独立 WebView2 profile（体积大、纯临时）
+app/_verify/webview-*/
 
 # 工作区记忆（个人偏好与路径，不进仓库）
 .workbuddy/

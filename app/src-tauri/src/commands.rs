@@ -1022,6 +1022,12 @@ pub fn list_backups(dir: String) -> Vec<crate::backup::BackupEntry> {
     crate::backup::list_backups(std::path::Path::new(&dir))
 }
 
+/// 对一列旧备份补做完整性校验，通过后界面会标「已校验」。
+#[tauri::command]
+pub fn verify_backup(dir: String, name: String) -> Result<(), String> {
+    crate::backup::verify_backup(std::path::Path::new(&dir), &name)
+}
+
 /// 把界面生成的文本（如本轮用时 CSV）写到用户选中的路径。
 #[tauri::command]
 pub fn write_text_file(path: String, content: String) -> Result<(), String> {
@@ -1201,12 +1207,17 @@ pub fn inspect_import(
     keep_duplicates: bool,
 ) -> Result<crate::importer::Outcome, String> {
     let conn = lock(&db)?;
-    let source = crate::importer::Source::read(std::path::Path::new(&path))?;
-    crate::importer::inspect(
-        &conn,
-        &source,
-        crate::importer::Options { keep_duplicates, strict_notetype: false, alias_suffix: "（Anki）" },
-    )
+    let p = std::path::Path::new(&path);
+    let opt = crate::importer::Options { keep_duplicates, strict_notetype: false, alias_suffix: "（Anki）" };
+    // 制卡稿包（zip 带图片）→ agent 制卡稿（.md / tiku-agent JSON）→ 导出文件，依次嗅探
+    if let Some(out) = crate::agent_import::inspect_zip(&conn, p, opt, &crate::media::media_dir())? {
+        return Ok(out);
+    }
+    let source = match crate::agent_import::read_if_agent(p)? {
+        Some(source) => source,
+        None => crate::importer::Source::read(p)?,
+    };
+    crate::importer::inspect(&conn, &source, opt)
 }
 
 /// 合并导入。整批一个事务：中途任何一条失败全部回滚，现有数据一个字节不动。
@@ -1220,8 +1231,16 @@ pub fn import_merge(
     if db.1.lock().map(|s| s.read_only).unwrap_or(false) {
         return Err("数据库正在只读保护中，不能导入。请先在备份面板恢复一份完好的库".to_string());
     }
-    let source = crate::importer::Source::read(std::path::Path::new(&path))?;
+    let p = std::path::Path::new(&path);
     let opt = crate::importer::Options { keep_duplicates, strict_notetype: false, alias_suffix: "（Anki）" };
+    // 制卡稿包（zip 带图片）自带媒体落盘 + 事务，走自己的执行路径
+    if let Some(out) = crate::agent_import::import_zip(&conn, p, opt, &crate::media::media_dir())? {
+        return Ok(out);
+    }
+    let source = match crate::agent_import::read_if_agent(p)? {
+        Some(source) => source,
+        None => crate::importer::Source::read(p)?,
+    };
 
     // 先预检一遍：致命问题（结构版本太新、文件不完整）在开事务之前就拦住，
     // 免得事务里写了一半才发现要回滚

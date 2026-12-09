@@ -37,6 +37,8 @@ pub struct BackupEntry {
     pub media_bytes: u64,
     /// 修改时间，毫秒
     pub created_at: i64,
+    /// 快照库通过 `PRAGMA quick_check`。新备份写完必查；旧备份只有用户点过「校验」才是 true。
+    pub verified: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -90,6 +92,12 @@ fn dir_size(path: &Path) -> (usize, u64) {
     (files, bytes)
 }
 
+/// 校验标记：写完快照跑过 quick_check 才落这个文件。
+/// list 时只读标记，不重跑检查——大库每次列备份都校验一遍会卡住界面。
+fn verified_marker(dir: &Path) -> PathBuf {
+    dir.join(".verified")
+}
+
 fn entry_of(dir: &Path) -> Option<BackupEntry> {
     let db_path = dir.join("tiku.db");
     let meta = fs::metadata(&db_path).ok()?;
@@ -101,6 +109,7 @@ fn entry_of(dir: &Path) -> Option<BackupEntry> {
         media_files,
         media_bytes,
         created_at: mtime_ms(&db_path),
+        verified: fs::metadata(verified_marker(dir)).is_ok(),
     })
 }
 
@@ -251,9 +260,44 @@ pub fn backup_now(
         }
     }
 
+    // 写完立刻验一遍：VACUUM INTO 很少出错，但磁盘满 / 断电 / 网盘同步冲突都可能
+    // 留下一个打不开的「备份」。坏了就删掉这份现场并报错，绝不留着骗人。
+    if let Err(detail) = verify_backup_dir(&dir) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(format!("备份已写出但完整性检查没过，已删除这份坏备份：{detail}"));
+    }
+    let _ = fs::write(verified_marker(&dir), b"ok");
+
     let entry = entry_of(&dir).ok_or_else(|| "备份写完却读不到文件".to_string())?;
     let removed = prune(base, keep);
     Ok(BackupResult { entry, removed })
+}
+
+/// 打开一份备份目录里的库跑 quick_check，顺带确认能查到卡片数。
+pub fn verify_backup_dir(dir: &Path) -> Result<(), String> {
+    let db_path = dir.join("tiku.db");
+    let conn = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("备份库打不开：{e}"))?;
+    crate::guard::quick_check(&conn)?;
+    let _: i64 = conn
+        .query_row("SELECT COUNT(*) FROM card", [], |r| r.get(0))
+        .map_err(|e| format!("备份库读不出卡片：{e}"))?;
+    Ok(())
+}
+
+/// 对已有的旧备份补做校验：通过就落标记，界面下次 list 时显示已校验。
+pub fn verify_backup(base: &Path, name: &str) -> Result<(), String> {
+    // name 来自界面列表（就是目录名），仍要防 `..` 越界
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err("备份名不合法".to_string());
+    }
+    let dir = base.join(name);
+    if !dir.is_dir() {
+        return Err("找不到这份备份".to_string());
+    }
+    verify_backup_dir(&dir)?;
+    fs::write(verified_marker(&dir), b"ok").map_err(|e| format!("写校验标记失败：{e}"))?;
+    Ok(())
 }
 
 // ---------------- 导出 ----------------
@@ -587,6 +631,52 @@ fn cell_text(c: &db::CardSummary, name: &str, opt: &ExportOptions) -> String {
     s
 }
 
+/// 一带多的附题导出成一列可读文本。按「第 N 题【题型】字段：内容」逐题列出，
+/// 每道题之间换行（CSV 单元格内的换行会被引号包住，Excel 里正常显示）。
+/// 用 `to_marker_source` 保留公式 / 图片 / 填空标记，但受「带解析」开关约束；
+/// 这一列是给人看的，不是回灌格式（回灌请用 JSON / .tiku）。
+fn questions_text(c: &db::CardSummary, opt: &ExportOptions) -> String {
+    let arr = match c.config.get("questions").and_then(|v| v.as_array()) {
+        Some(a) if !a.is_empty() => a,
+        _ => return String::new(),
+    };
+    let mut out = String::new();
+    for (i, q) in arr.iter().enumerate() {
+        let kind = match q.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+            "CHOICE" => "选择题",
+            "CLOZE" => "填空",
+            "QA" => "问答",
+            other => other,
+        };
+        out.push_str(&format!("第{}题【{}】", i + 1, kind));
+        if let Some(map) = q.get("fields").and_then(|v| v.as_object()) {
+            // 固定顺序，跟界面上 KNOWLEDGE_FIELDS 的展示顺序一致
+            for name in ["题干", "选项", "内容", "问题", "答案", "解析"] {
+                let v = match map.get(name) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if !opt.include_analysis && name == "解析" {
+                    continue;
+                }
+                let s = if opt.rich_text {
+                    crate::content::to_marker_source(v)
+                } else {
+                    crate::content::to_plain(v)
+                };
+                if s.trim().is_empty() {
+                    continue;
+                }
+                out.push_str(&format!("\n{name}：{s}"));
+            }
+        }
+        if i + 1 < arr.len() {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// 一个字段的预览：完整版 vs 按当前开关导出版。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -777,6 +867,13 @@ pub fn export_csv_with(
     let decks = db::list_decks(conn).map_err(|e| e.to_string())?;
 
     let split = opt.answer == "split";
+    // 只有范围内真有一带多附题时才加「附题」列——普通库的表头保持不变
+    let has_questions = cards.iter().any(|c| {
+        c.config
+            .get("questions")
+            .and_then(|v| v.as_array())
+            .map_or(false, |a| !a.is_empty())
+    });
 
     // 宽表：字段列取各笔记类型的并集；再补卡片里出现、但类型定义里没有的键（历史脏数据）
     let mut cols = field_names(&notetypes);
@@ -797,6 +894,9 @@ pub fn export_csv_with(
 
     let mut out = String::from("\u{feff}");
     let mut header = vec!["卡组".to_string(), "类型".to_string()];
+    if has_questions {
+        header.push("附题".to_string());
+    }
     if split {
         header.extend(cols.iter().cloned());
     } else {
@@ -819,6 +919,9 @@ pub fn export_csv_with(
     for (idx, c) in cards.iter().enumerate() {
         progress("写入卡片", idx + 1, cards.len());
         let mut row = vec![deck_label(&decks, &c.deck_id), c.notetype_name.clone()];
+        if has_questions {
+            row.push(questions_text(c, opt));
+        }
         if split {
             for name in &cols {
                 row.push(cell_text(c, name, opt));
@@ -1242,6 +1345,8 @@ mod tests {
 
         assert!(Path::new(&res.entry.path).join("tiku.db").is_file());
         assert!(res.entry.db_bytes > 0);
+        assert!(res.entry.verified, "新备份写完应该已校验");
+        assert!(verify_backup(&base, &res.entry.name).is_ok());
         // 快照本身要能打开，且带着 schema 里的表
         let snap = Connection::open(Path::new(&res.entry.path).join("tiku.db")).unwrap();
         let n: i64 = snap
@@ -1257,6 +1362,34 @@ mod tests {
 
         drop(conn);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 坏备份不能被当成有效的：校验要报错，旧备份没标记时 verified=false。
+    #[test]
+    fn broken_backup_fails_verification_and_is_not_marked() {
+        let dir = temp_base("broken");
+        let db_path = dir.join("tiku.db");
+        let db = db::Db::open(&db_path).unwrap();
+        let conn = db.0.lock().unwrap();
+        let base = dir.join("backups");
+        let res = backup_now(&conn, &base, false, 5).unwrap();
+        assert!(res.entry.verified);
+        drop(conn);
+        drop(db);
+
+        // 把快照截断，模拟断电写坏
+        let snap = Path::new(&res.entry.path).join("tiku.db");
+        let len = fs::metadata(&snap).unwrap().len();
+        let f = fs::OpenOptions::new().write(true).open(&snap).unwrap();
+        f.set_len(len / 2).unwrap();
+        drop(f);
+        let _ = fs::remove_file(Path::new(&res.entry.path).join(".verified"));
+
+        assert!(verify_backup(&base, &res.entry.name).is_err(), "坏快照应该校验失败");
+        let list = list_backups(&base);
+        assert!(!list[0].verified, "没标记的旧备份不该显示已校验");
+        assert!(verify_backup(&base, "../逃逸").is_err(), "目录穿越要被拒");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1317,7 +1450,8 @@ mod tests {
 
         let text = fs::read_to_string(&out).unwrap();
         assert!(text.starts_with('\u{feff}'), "缺 BOM，Excel 会乱码");
-        assert!(text.contains("卡组,类型,问题,答案"), "表头不对：{text}");
+        // v14 起每个库都内置「一带多」题型，宽表字段取各题型并集，「内容」列固定在表头里
+        assert!(text.contains("卡组,类型,内容,问题,答案"), "表头不对：{text}");
         // 逗号触发整体加引号，内部引号翻倍
         assert!(
             text.contains("\"公考, 行测\""),
@@ -1330,6 +1464,60 @@ mod tests {
 
         drop(conn);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 一带多的附题不能被 CSV 静默丢掉：有附题时多出一列，题目与答案都在；
+    /// 普通卡的表头不受影响（见 export_csv_has_bom_and_plain_fields）。
+    #[test]
+    fn export_csv_keeps_material_questions() {
+        let dir = temp_base("csv-questions");
+        let db_path = dir.join("tiku.db");
+        let db = db::Db::open(&db_path).unwrap();
+        let conn = db.0.lock().unwrap();
+        let deck = db::create_deck(&conn, "材料题", None).unwrap();
+        let nt: String = conn
+            .query_row("SELECT id FROM notetype WHERE type = 'KNOWLEDGE'", [], |r| r.get(0))
+            .unwrap();
+        let cfg = json!({"questions": [
+            {"id":"q1","kind":"QA","fields":{
+                "问题":"材料说明了什么",
+                "答案":"说明了镉污染",
+                "解析":"结合上下文"
+            }},
+            {"id":"q2","kind":"CHOICE","fields":{
+                "题干":"下列说法正确的是",
+                "选项":"A. 甲\nB. 乙",
+                "答案":"B"
+            }}
+        ]});
+        db::create_card_with_config(
+            &conn, &deck.id, &nt,
+            json!({"内容":{"type":"doc","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"材料正文"}]}
+            ]}}),
+            vec![], cfg.clone(),
+        ).unwrap();
+
+        let out = dir.join("导出").join("q.csv");
+        let res = export_csv(&conn, &out, &ExportOptions::default()).unwrap();
+        assert_eq!(res.rows, 1);
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains("类型,附题,内容"), "表头没有附题列：{text}");
+        assert!(text.contains("第1题【问答】"), "附题序号/题型丢了：{text}");
+        assert!(text.contains("镉污染"), "附题答案丢了：{text}");
+        assert!(text.contains("第2题【选择题】"), "第二道附题丢了：{text}");
+        assert!(text.contains("解析：结合上下文"), "附题解析丢了：{text}");
+
+        // 关掉「带解析」时，附题里的解析同样不出现
+        let mut opt = ExportOptions::default();
+        opt.include_analysis = false;
+        let out2 = dir.join("导出").join("q-no-analysis.csv");
+        export_csv(&conn, &out2, &opt).unwrap();
+        let text2 = fs::read_to_string(&out2).unwrap();
+        assert!(!text2.contains("结合上下文"), "关掉带解析后附题解析还在：{text2}");
+
+        drop(conn); drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 
