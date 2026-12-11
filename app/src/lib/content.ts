@@ -16,6 +16,7 @@
  *   {{blank:3}}       复习正面里被遮住的填空（3 = 字数），见 `render_template`
  *   <b>…</b>          加粗，另有 <i>斜体</i> / <u>下划线</u> /
  *                     <s>删除线</s> / <sup>上标</sup> / <sub>下标</sub>，可嵌套
+ *   <color=#rrggbb>… 字体颜色（六位十六进制，可嵌套在其他样式里）
  *   \$                字面量美元符
  *
  * 为什么保留字符串这一层：模板渲染、列表预览、全文索引、导出都在 Rust 侧，
@@ -23,7 +24,7 @@
  */
 
 /** 文字样式。顺序即序列化时的规范顺序，保证往返稳定。 */
-export type MarkName = "bold" | "italic" | "underline" | "strike" | "sup" | "sub";
+export type MarkName = "bold" | "italic" | "underline" | "strike" | "sup" | "sub" | "color";
 
 export const MARK_ORDER: MarkName[] = [
   "bold",
@@ -32,7 +33,15 @@ export const MARK_ORDER: MarkName[] = [
   "strike",
   "sup",
   "sub",
+  "color",
 ];
+
+/** 字体色统一收成 #rrggbb，避免标记串里混进任意 CSS 表达式 */
+export function normalizeColor(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  return /^#[0-9a-f]{6}$/.test(v) ? v : null;
+}
 
 /** 标记写法 → mark 名。`<strong>` / `<em>` 也认，方便从别处粘进来的 HTML */
 const MARK_TAGS: Record<string, MarkName> = {
@@ -46,9 +55,11 @@ const MARK_TAGS: Record<string, MarkName> = {
   strike: "strike",
   sup: "sup",
   sub: "sub",
+  color: "color",
 };
 
-const TAG_RE = /^<(\/?)(strong|b|em|i|u|strike|del|s|sup|sub)>/;
+/** `<color=#b8452f>` / `</color>`；六位色值固定，别让标记串变成注入口 */
+const TAG_RE = /^<(\/?)(color|strong|b|em|i|u|strike|del|s|sup|sub)(?:=(#[0-9a-fA-F]{6}))?>/;
 
 /** 图片上的一块遮罩（贴纸式挖空）。坐标是图片宽高的千分比，0~1000。 */
 export interface OiRegion {
@@ -63,7 +74,7 @@ export interface OiRegion {
 }
 
 export type Segment =
-  | { type: "text"; text: string; marks?: MarkName[] }
+  | { type: "text"; text: string; marks?: MarkName[]; color?: string }
   | { type: "math"; latex: string; display: boolean }
   | { type: "image"; alt: string; asset: string; width?: number; regions?: OiRegion[] }
   | { type: "code"; lang: string; text: string }
@@ -143,11 +154,17 @@ export function parseContent(src: string): Segment[] {
   const out: Segment[] = [];
   let buf = "";
   /** 当前还开着的 mark，按出现顺序压栈；`</b>` 只摘掉对应的那个 */
-  const active: MarkName[] = [];
+  const active: { name: MarkName; color?: string }[] = [];
   const flush = () => {
     if (buf) {
-      const marks = MARK_ORDER.filter((m) => active.includes(m));
-      out.push({ type: "text", text: buf, marks: marks.length ? marks : undefined });
+      const marks = MARK_ORDER.filter((m) => active.some((a) => a.name === m));
+      const color = [...active].reverse().find((a) => a.name === "color")?.color;
+      out.push({
+        type: "text",
+        text: buf,
+        marks: marks.length ? marks : undefined,
+        color,
+      });
       buf = "";
     }
   };
@@ -170,17 +187,21 @@ export function parseContent(src: string): Segment[] {
       }
     }
 
-    // 文字样式标签：只认 <b>/<i>/<u> 这几种，别的 `<` 当正文
+    // 文字样式标签：只认这几种，别的 `<` 当正文
     if (c === "<") {
       const m = TAG_RE.exec(src.slice(i));
       if (m) {
         flush();
         const name = MARK_TAGS[m[2]];
         if (m[1]) {
-          const at = active.lastIndexOf(name);
-          if (at >= 0) active.splice(at, 1);
-        } else if (!active.includes(name)) {
-          active.push(name);
+          for (let k = active.length - 1; k >= 0; k--) {
+            if (active[k].name === name) {
+              active.splice(k, 1);
+              break;
+            }
+          }
+        } else if (!active.some((a) => a.name === name)) {
+          active.push(name === "color" ? { name, color: normalizeColor(m[3]) ?? undefined } : { name });
         }
         i += m[0].length;
         continue;

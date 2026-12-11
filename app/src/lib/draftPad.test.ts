@@ -1,5 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { clearDraft, hasDraft, readDraft, writeDraft } from "./draftPad";
+import {
+  clearDraft,
+  DEFAULT_PEN_COLOR,
+  hasDraft,
+  PEN_COLORS,
+  readDraft,
+  readPenColor,
+  writeDraft,
+  writePenColor,
+} from "./draftPad";
 
 const PNG = "data:image/png;base64,iVBORw0KGgo=";
 
@@ -39,5 +48,16 @@ describe("draftPad localStorage", () => {
     localStorage.setItem("tiku.draftPad.broken", "not-a-data-url");
     expect(hasDraft("broken")).toBe(false);
     expect(readDraft("broken")).toBeNull();
+  });
+
+  it("画笔有预设默认色，自选色可保留，非法色回退", () => {
+    expect(PEN_COLORS.length).toBeGreaterThanOrEqual(3);
+    expect(readPenColor()).toBe(DEFAULT_PEN_COLOR);
+    expect(writePenColor("#123abc")).toBe(true);
+    expect(readPenColor()).toBe("#123abc");
+    expect(writePenColor("red")).toBe(false);
+    expect(readPenColor()).toBe("#123abc");
+    localStorage.setItem("tiku.draftPad.color", "garbage");
+    expect(readPenColor()).toBe(DEFAULT_PEN_COLOR);
   });
 });

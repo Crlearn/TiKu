@@ -299,7 +299,14 @@ function PreviewLine({ value, tokens }: { value: unknown; tokens?: string[] }) {
     <>
       {segs.map((s, i) => {
         const key = `${i}-${s.kind}`;
-        if (s.kind === "text") return <Hit key={key} text={s.text} tokens={tokens} />;
+        if (s.kind === "text")
+          return s.color ? (
+            <span key={key} style={{ color: s.color }}>
+              <Hit text={s.text} tokens={tokens} />
+            </span>
+          ) : (
+            <Hit key={key} text={s.text} tokens={tokens} />
+          );
         if (s.kind === "math") {
           return (
             <span key={key} className="tiku-preview-math">

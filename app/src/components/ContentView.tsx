@@ -252,18 +252,19 @@ function MediaImage({
   );
 }
 
-/** 加粗 / 斜体 / 下划线 / 删除线 / 上标 / 下标：按 mark 顺序套成嵌套标签 */
-function Marked({ text, marks }: { text: string; marks?: MarkName[] }) {
+/** 加粗 / 斜体 / 下划线 / 删除线 / 上标 / 下标 / 字体颜色：按 mark 顺序套成嵌套标签 */
+function Marked({ text, marks, color }: { text: string; marks?: MarkName[]; color?: string }) {
   if (!text) return null;
-  if (!marks?.length) return <>{text}</>;
   let node: ReactNode = text;
-  for (const m of marks) {
+  // 字体色贴着文字套，外面再套粗斜体等标签，颜色不被别人的样式冲掉
+  if (color) node = <span style={{ color }}>{node}</span>;
+  for (const m of marks ?? []) {
     if (m === "bold") node = <strong>{node}</strong>;
     else if (m === "italic") node = <em>{node}</em>;
     else if (m === "underline") node = <u>{node}</u>;
     else if (m === "strike") node = <s>{node}</s>;
     else if (m === "sup") node = <sup>{node}</sup>;
-    else node = <sub>{node}</sub>;
+    else if (m === "sub") node = <sub>{node}</sub>;
   }
   return <>{node}</>;
 }
@@ -309,7 +310,7 @@ function ClozeSpan({
       {inner.length === 0
         ? "…"
         : inner.map((s, i) => {
-            if (s.type === "text") return <Marked key={i} text={s.text} marks={s.marks} />;
+            if (s.type === "text") return <Marked key={i} text={s.text} marks={s.marks} color={s.color} />;
             // 填空里塞独立公式没什么意义，一律按行内排
             if (s.type === "math") return <Formula key={i} latex={s.latex} display={false} />;
             return <span key={i}>{s.type === "cloze" ? s.text : ""}</span>;
@@ -370,7 +371,7 @@ function renderSegments(
   /** 正文里第几处 blank，用来查它在 units 里的答案 */
   let bi = 0;
   return segments.map((s, i) => {
-    if (s.type === "text") return <Marked key={i} text={s.text} marks={s.marks} />;
+    if (s.type === "text") return <Marked key={i} text={s.text} marks={s.marks} color={s.color} />;
     if (s.type === "math") return <Formula key={i} latex={s.latex} display={s.display} />;
     if (s.type === "code") return <CodeBlock key={i} lang={s.lang} text={s.text} />;
     if (s.type === "blank") {

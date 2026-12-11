@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { Pencil, Play, X } from "lucide-react";
 import { analysisOf, fieldToMarker, parseChoice, readConfig, shuffleOptions } from "../lib/choice";
-import { docToMarker, valueToDoc } from "../editor/serialize";
+import { docToMarker, isDocEmpty, valueToDoc } from "../editor/serialize";
 import { readQuestions } from "../lib/knowledge";
 import { resolveShuffle, useShuffleScope } from "../lib/prefs";
 import type { CardSummary, NotetypeInfo } from "../types";
@@ -49,10 +49,11 @@ export function CardDetailModal({
     const order = [...(nt?.fields ?? [])].sort((a, b) => a.order - b.order).map((f) => f.name);
     const keys = Object.keys(card.fields ?? {});
     const names = [...order.filter((k) => keys.includes(k)), ...keys.filter((k) => !order.includes(k))];
-    return names.map((name) => ({
-      name,
-      marker: docToMarker(valueToDoc(card.fields?.[name])),
-    }));
+    return names.flatMap((name) => {
+      // 空解析不占一块区域；其它字段仍显示空占位，方便一眼看到缺了什么
+      if (name === "解析" && isDocEmpty(valueToDoc(card.fields?.[name]))) return [];
+      return [{ name, marker: docToMarker(valueToDoc(card.fields?.[name])) }];
+    });
   }, [card, notetypes]);
 
   // 选择题不按字段逐条列：题干、选项、答案、解析排成一张题的样子

@@ -250,12 +250,11 @@ export function NewCardModal({ open, notetypes, deckName, tags: allTags = [], ed
    */
 
   /**
-   * 换类型：把已输入内容按「字段顺序」搬到新字段上。
+   * 换类型：先把同名字段原样留下，其余按字段顺序搬。
    *
-   * 以前只改 ntId：docs 以字段名为键，换成填空后第一个字段叫「内容」，
-   * 原先写在「问题」里的字就取不到了，看起来像被清空。
-   * 顺序搬是唯一不猜语义的搬法（问答的「问题」→填空的「内容」，
-   * 「答案」落到第二个字段，放不下就明说丢了）。
+   * 以前只按顺序搬：填空「内容 / 解析」换成问答「问题 / 答案 / 解析」时，
+   * 旧解析落到「答案」，新「解析」反而是空的——名字明明一样却对不上。
+   * 现在同名字段优先，剩下的再按顺序填空位，放不下才明说丢了。
    */
   function changeNotetype(nextId: string) {
     if (nextId === ntId) return;
@@ -263,13 +262,24 @@ export function NewCardModal({ open, notetypes, deckName, tags: allTags = [], ed
     if (!next) return;
     const nextFields = [...next.fields].sort((a, b) => a.order - b.order).map((f) => f.name);
     const filled = sortedFields
-      .map((f) => docs[f.name])
-      .filter((d): d is PMNode => !!d && !isDocEmpty(d));
+      .map((f) => ({ name: f.name, doc: docs[f.name] }))
+      .filter((x): x is { name: string; doc: PMNode } => !!x.doc && !isDocEmpty(x.doc));
 
     const moved: Record<string, PMNode> = {};
-    nextFields.forEach((name, i) => {
-      const d = filled[i];
-      if (d) moved[name] = d;
+    const used = new Set<number>();
+    // 同名字段直接留下：「解析」换到另一种题型还是解析
+    nextFields.forEach((name) => {
+      const at = filled.findIndex((p, i) => !used.has(i) && p.name === name);
+      if (at >= 0) {
+        moved[name] = filled[at].doc;
+        used.add(at);
+      }
+    });
+    // 剩下的按顺序填空位
+    const rest = filled.filter((_, i) => !used.has(i)).map((p) => p.doc);
+    const free = nextFields.filter((n) => !moved[n]);
+    free.forEach((name, i) => {
+      if (rest[i]) moved[name] = rest[i];
     });
 
     if (!editing) clearDraft(ntId);
@@ -278,20 +288,20 @@ export function NewCardModal({ open, notetypes, deckName, tags: allTags = [], ed
     // 附题只在一带多里有意义；离开时丢掉，回来时给一个空数组。
     // 更新函数里直接读旧 cfg，避免连着切两次时拿到过期状态。
     setCfg((c) => {
-      const { questions: _old, ...rest } = c;
+      const { questions: _old, ...cfgRest } = c;
       return (next.type === "KNOWLEDGE"
-        ? withQuestions(rest, readQuestions(c))
-        : rest) as ChoiceConfig;
+        ? withQuestions(cfgRest, readQuestions(c))
+        : cfgRest) as ChoiceConfig;
     });
     setError(null);
 
-    const lost = filled.length - nextFields.length;
+    const lost = filled.length - Object.keys(moved).length;
     if (lost > 0) {
       setTypeNote(
         `新题型只有 ${nextFields.length} 个字段，最后 ${lost} 段内容没有位置，已丢掉`,
       );
     } else if (filled.length > 0) {
-      setTypeNote(`已按字段顺序把内容搬到「${nextFields.slice(0, filled.length).join("」「")}」`);
+      setTypeNote(`已把内容搬到「${nextFields.filter((n) => moved[n]).join("」「")}」（同名字段保留，其余按顺序）`);
     } else {
       setTypeNote(null);
     }
@@ -420,7 +430,7 @@ export function NewCardModal({ open, notetypes, deckName, tags: allTags = [], ed
           <select
             value={ntId}
             onChange={(e) => changeNotetype(e.target.value)}
-            title="换题型时已输入的内容会按字段顺序搬过去；同组的复习进度保留"
+            title="换题型时同名字段直接保留，其余按字段顺序搬过去；同组的复习进度保留"
             className="w-full rounded-md border border-line bg-paper px-2.5 py-1.5 text-[13px] outline-none focus:border-[#c9c1b5] disabled:opacity-60"
           >
             {notetypes.map((n) => (
@@ -431,7 +441,7 @@ export function NewCardModal({ open, notetypes, deckName, tags: allTags = [], ed
           </select>
           {editing && (
             <p className="mt-2 mb-2 text-[11px] leading-relaxed text-ink-faint">
-              可换题型：字段按原顺序搬到新字段，放不下的末尾内容会丢；同一组复习进度保留。
+              可换题型：同名字段直接保留，其余按原顺序搬入；放不下的末尾内容会丢，同一组复习进度保留。
             </p>
           )}
           {typeNote && (

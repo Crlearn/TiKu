@@ -14,8 +14,41 @@ const MAX_BYTES = 600 * 1000;
 export const DRAFT_W = 900;
 export const DRAFT_H = 560;
 
+/** 画笔预设色：先给几个常用色，再让用户在色轮里自选。 */
+export const PEN_COLORS = [
+  { name: "墨色", value: "#22252a" },
+  { name: "朱砂", value: "#b8452f" },
+  { name: "靛蓝", value: "#2f5a8f" },
+  { name: "苔绿", value: "#3f7a68" },
+  { name: "赭黄", value: "#a5761f" },
+] as const;
+
+export const DEFAULT_PEN_COLOR: string = PEN_COLORS[0].value;
+
+const COLOR_KEY = `${PREFIX}color`;
+
 function keyOf(cardId: string): string {
   return `${PREFIX}${cardId}`;
+}
+
+/** 画笔颜色是操作习惯，跨卡保留；非法值一律回默认色。 */
+export function readPenColor(): string {
+  try {
+    const value = localStorage.getItem(COLOR_KEY);
+    return value && /^#[0-9a-fA-F]{6}$/.test(value) ? value : DEFAULT_PEN_COLOR;
+  } catch {
+    return DEFAULT_PEN_COLOR;
+  }
+}
+
+export function writePenColor(color: string): boolean {
+  if (!/^#[0-9a-fA-F]{6}$/.test(color)) return false;
+  try {
+    localStorage.setItem(COLOR_KEY, color);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** 读一张草稿的 dataURL；坏数据 / 过期数据一律当没有。 */

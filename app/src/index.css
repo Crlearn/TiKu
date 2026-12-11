@@ -265,6 +265,18 @@ body {
   opacity: 0.35;
   cursor: default;
 }
+/* 字色浮层里的文字按钮不是 24×24 图标按钮，别被工具条统一样式压窄 */
+.tiku-toolbar [data-editor-color-default],
+.tiku-toolbar [data-editor-color-save] {
+  display: inline-flex;
+  width: auto;
+  height: auto;
+}
+.tiku-toolbar [data-editor-color-remove] {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+}
 /* 光标所在处已带上的样式（加粗 / 斜体 / 下划线 / 删除线 / 上标 / 下标） */
 .tiku-toolbar button.is-active {
   background: rgba(184, 69, 47, 0.09);

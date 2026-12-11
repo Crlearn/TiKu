@@ -30,6 +30,7 @@ import {
   Strikethrough,
   Subscript,
   Superscript,
+  Type,
   Underline,
   Undo2,
 } from "lucide-react";
@@ -40,6 +41,7 @@ import type { MarkName, OiRegion } from "../lib/content";
 import { detectIndentUnit, highlight, LANG_OPTIONS, resolveLang } from "../lib/highlight";
 import { texToSvgSafe } from "../lib/mathjax";
 import { getCodeColor, setCodeColor, useCodeColor } from "../lib/prefs";
+import { addPaletteColor, removePaletteColor, usePalette } from "../lib/palette";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { FormulaDialog } from "../components/FormulaDialog";
 import { emptyDoc, schema } from "./schema";
@@ -57,6 +59,15 @@ import { prefetchTexMml, texToMmlCached } from "../lib/mathjax";
 /** 同编辑器内复制时塞进剪贴板的私有标记：用它区分「搬一段」和「从别的卡抄一段」 */
 const SELF_COPY_MIME = "application/x-tiku-editor";
 let editorSeq = 0;
+
+/** 字体色预设：先给几个常用的，再加自选色轮 */
+const TEXT_COLOR_PRESETS = [
+  { name: "朱砂", value: "#b8452f" },
+  { name: "靛蓝", value: "#2f5a8f" },
+  { name: "苔绿", value: "#3f7a68" },
+  { name: "赭黄", value: "#a5761f" },
+  { name: "紫棠", value: "#7a4f8a" },
+] as const;
 
 // ---------------- 输入规则：`$x$` 与 `$$x$$` ----------------
 
@@ -1034,6 +1045,12 @@ export function FieldEditor({
   const [clipBusy, setClipBusy] = useState(false);
   /** 编辑器内右键菜单（挖空 / 公式 / 图片） */
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  /** 字体色浮层：颜色 mark 带值，单独一个面板比堆一排按钮清楚 */
+  const [colorOpen, setColorOpen] = useState(false);
+  /** 用户存下的自选色，跨卡片、跨刷新保留 */
+  const savedColors = usePalette("text");
+  /** 色轮当前颜色，用来「存为预设」 */
+  const [customColor, setCustomColor] = useState(() => savedColors[0] ?? "#7a4f8a");
   /** 代码高亮配色是全局偏好，工具条这里只负责切 */
   const codeColor = useCodeColor();
 
@@ -1332,13 +1349,16 @@ export function FieldEditor({
 
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || !doc) return;
+    if (!view) return;
+    // doc 变 null 也要清空：换题型时同名但换内容的字段会复用同一个编辑器实例，
+    // 只 return 会让界面留着上一题型的旧字，而保存取的是 docs 里的空值。
+    const next = doc ?? emptyDoc();
     const prev = lastDoc.current;
     // 有些调用方每次渲染都把 doc JSON 重新解析成新节点：这里比内容而不是比引用，
     // 否则每敲一个字都会重建 EditorState，光标跳回开头
-    if (prev && (doc === prev || doc.eq(prev))) return;
-    lastDoc.current = doc;
-    view.updateState(EditorState.create({ doc, plugins }));
+    if (prev && next.eq(prev)) return;
+    lastDoc.current = next;
+    view.updateState(EditorState.create({ doc: next, plugins }));
   }, [doc]);
 
   // 预热文档里所有公式的 MathML（复制到 Word 用）；引擎懒加载，失败静默走降级
@@ -1395,6 +1415,46 @@ export function FieldEditor({
     const v = viewRef.current;
     if (!v) return;
     toggleTextMark(v, name);
+    v.focus();
+  };
+
+  /**
+   * 字体颜色：选中文字就改这一段；没选中就改后续输入（storedMark）。
+   * 再点同一个颜色等于取消，和其余样式按钮的 toggle 口径一致。
+   */
+  const applyTextColor = (color: string | null) => {
+    const v = viewRef.current;
+    if (!v) return;
+    const type = schema.marks.color;
+    const { state } = v;
+    const { from, to, empty } = state.selection;
+    let tr = state.tr;
+    if (empty) {
+      const stored = (state.storedMarks ?? state.selection.$from.marks()).find(
+        (m) => m.type === type,
+      );
+      const same = !!color && stored?.attrs.color?.toLowerCase() === color;
+      if (same && stored) tr = tr.removeStoredMark(stored);
+      else if (color) tr = tr.addStoredMark(type.create({ color }));
+      else if (stored) tr = tr.removeStoredMark(stored);
+    } else {
+      const allSame =
+        !!color &&
+        (() => {
+          let found = false;
+          let same = true;
+          state.doc.nodesBetween(from, to, (node) => {
+            if (!node.isText) return;
+            found = true;
+            const m = node.marks.find((x) => x.type === type);
+            if (m?.attrs.color?.toLowerCase() !== color) same = false;
+          });
+          return found && same;
+        })();
+      if (allSame || !color) tr = tr.removeMark(from, to, type);
+      else tr = tr.addMark(from, to, type.create({ color }));
+    }
+    v.dispatch(tr.scrollIntoView());
     v.focus();
   };
 
@@ -1554,6 +1614,109 @@ export function FieldEditor({
         >
           <Subscript size={13} strokeWidth={2.1} />
         </button>
+        <div className="relative">
+          <button
+            type="button"
+            title="字体颜色：选中文字后选色，再点同色取消"
+            data-editor-text-color
+            className={colorOpen ? "is-active" : undefined}
+            onClick={() => setColorOpen((o) => !o)}
+          >
+            <Type size={13} strokeWidth={2.1} />
+          </button>
+          {colorOpen && (
+            <div
+              className="absolute left-0 top-full z-30 mt-1 w-[340px] max-w-[calc(100vw-40px)] rounded-md border border-line bg-surface p-2 shadow-lg"
+              onMouseDown={(e) => {
+                // 别让浮层抢走编辑器选区；色轮本身要放行才能弹出系统面板
+                if ((e.target as HTMLElement).tagName !== "INPUT") e.preventDefault();
+              }}
+            >
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  title="恢复默认字色"
+                  data-editor-color-default
+                  className="shrink-0 whitespace-nowrap rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+                  onClick={() => {
+                    applyTextColor(null);
+                    setColorOpen(false);
+                  }}
+                >
+                  默认
+                </button>
+                {TEXT_COLOR_PRESETS.map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    title={preset.name}
+                    data-editor-color-preset={preset.value}
+                    aria-label={preset.name}
+                    className="h-5 w-5 rounded-full border border-black/10 transition hover:scale-110"
+                    style={{ backgroundColor: preset.value }}
+                    onClick={() => {
+                      applyTextColor(preset.value);
+                      setColorOpen(false);
+                    }}
+                  />
+                ))}
+                <label title="自选字体颜色" className="ml-auto flex cursor-pointer items-center gap-1 text-[11px] text-ink-faint">
+                  <input
+                    type="color"
+                    value={customColor}
+                    data-editor-color-custom
+                    className="h-5 w-5 cursor-pointer rounded border border-line bg-transparent p-0"
+                    onChange={(e) => {
+                      const value = e.target.value.toLowerCase();
+                      setCustomColor(value);
+                      applyTextColor(value);
+                    }}
+                  />
+                  自选
+                </label>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-line pt-2">
+                <button
+                  type="button"
+                  title="把当前自选色存为预设，下次直接点"
+                  data-editor-color-save
+                  className="shrink-0 whitespace-nowrap rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink"
+                  onClick={() => addPaletteColor("text", customColor)}
+                >
+                  ＋ 存为预设
+                </button>
+                {savedColors.length === 0 && (
+                  <span className="text-[11px] text-ink-faint">还没存自选色</span>
+                )}
+                {savedColors.map((color) => (
+                  <span key={color} className="group relative inline-flex">
+                    <button
+                      type="button"
+                      title={`已存色 ${color}`}
+                      data-editor-color-saved={color}
+                      aria-label={color}
+                      className="h-5 w-5 rounded-full border border-black/10 transition hover:scale-110"
+                      style={{ backgroundColor: color }}
+                      onClick={() => {
+                        applyTextColor(color);
+                        setColorOpen(false);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      title={`移除 ${color}`}
+                      data-editor-color-remove={color}
+                      className="absolute -right-1 -top-1 h-3.5 w-3.5 items-center justify-center rounded-full bg-surface text-[10px] leading-none text-ink-faint opacity-0 shadow transition group-hover:opacity-100 hover:text-accent"
+                      onClick={() => removePaletteColor("text", color)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
         <span className="mx-1 h-4 w-px bg-line" />
         <button
           type="button"

@@ -11,7 +11,7 @@
 
 import clsx from "clsx";
 import { Check, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import type { ChoiceData } from "../lib/choice";
 import { analysisOf, parseChoice, shuffleOptions } from "../lib/choice";
 import { useMaterialMode } from "../lib/prefs";
@@ -76,6 +76,9 @@ export function MaterialReview({
 
   const total = parsed.length;
   const allDone = done.size >= total;
+
+  const goPrev = useCallback(() => setCur((i) => Math.max(0, i - 1)), []);
+  const goNext = useCallback(() => setCur((i) => Math.min(total - 1, i + 1)), [total]);
 
   /** 单题是否已出答案：做题模式等整卷翻面；背题模式提交即出 */
   const revealedQ = (id: string) => revealed || (mode === "recite" && done.has(id));
@@ -147,15 +150,24 @@ export function MaterialReview({
       {/* ---------------- 左栏：材料 ---------------- */}
       <aside className={clsx(matOpen ? "block" : "hidden", "min-[980px]:block")} data-material-pane>
         <div className="rounded-lg border border-line bg-paper px-3.5 py-3 min-[980px]:sticky min-[980px]:top-2 min-[980px]:max-h-[calc(100vh-140px)] min-[980px]:overflow-y-auto">
-          <p className="mb-1.5 flex items-center gap-1.5 text-[11px] tracking-wide text-ink-faint">
-            材料
-          </p>
+          <div className="mb-1.5 flex items-center gap-2 text-[11px] tracking-wide text-ink-faint">
+            <span>材料</span>
+            {cardId && (
+              <DraftPad
+                cardId={cardId}
+                cur={cur}
+                total={total}
+                onPrev={goPrev}
+                onNext={goNext}
+                className="ml-auto"
+              />
+            )}
+          </div>
           <ContentView
             source={material}
             className="text-[14px] leading-[1.85] text-ink"
             placeholder="（这张卡没有材料正文）"
           />
-          {cardId && <DraftPad cardId={cardId} />}
         </div>
       </aside>
 
@@ -344,7 +356,7 @@ export function MaterialReview({
           {/* 操作区：提交 / 上一题 / 下一题 */}
           <div className="mt-3 flex items-center gap-2">
             <button
-              onClick={() => setCur((i) => Math.max(0, i - 1))}
+              onClick={goPrev}
               disabled={!hasPrev}
               className="rounded-md border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:border-[#d8cfc2] hover:text-ink disabled:opacity-40"
             >
@@ -368,7 +380,7 @@ export function MaterialReview({
             )}
             {qRevealed && !allDone && (
               <button
-                onClick={() => setCur((i) => Math.min(total - 1, i + 1))}
+                onClick={goNext}
                 disabled={!hasNext}
                 className="flex-1 rounded-md bg-ink py-1.5 text-[12px] text-paper transition hover:bg-ink-mid disabled:opacity-40"
               >

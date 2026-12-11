@@ -13,7 +13,7 @@ function item(id: string): ConsolidateItem {
     deck_id: "d",
     template_ord: 0,
     cloze_gid: -1,
-    notetype_name: "基础问答",
+    notetype_name: "问答",
     notetype_type: "QA",
     fields: {},
     tags: [],

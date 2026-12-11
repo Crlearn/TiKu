@@ -2,13 +2,14 @@
  * ProseMirror schema：卡片正文的最小集合。
  *
  * 只有四种「块」：段落、独立公式、代码块；行内四种：文字、行内公式、图片、填空；
- * 外加六个文字样式 mark：加粗 / 斜体 / 下划线 / 删除线 / 上标 / 下标。
+ * 外加七个文字样式 mark：加粗 / 斜体 / 下划线 / 删除线 / 上标 / 下标 / 字体颜色。
  * 不做标题 / 列表 / 表格：这个工具的正文字段就是一问一答，块级结构越多，
  * 序列化回标记字符串的边界越难保证。需要排版时靠空行和独立公式已经够用，
  * 代码则整块放进 code_block（内部只认纯文字）。
  */
 
 import { Schema, type DOMOutputSpec, type Node as PMNode } from "prosemirror-model";
+import { normalizeColor } from "../lib/content";
 
 const mathInlineSpec = {
   inline: true,
@@ -197,6 +198,29 @@ export const schema = new Schema({
     sub: {
       parseDOM: [{ tag: "sub" }],
       toDOM: () => ["sub", 0] as DOMOutputSpec,
+    },
+    color: {
+      attrs: { color: { default: null } },
+      parseDOM: [
+        {
+          tag: "span[data-tiku-color]",
+          getAttrs: (el: HTMLElement) => ({ color: normalizeColor(el.getAttribute("data-tiku-color")) }),
+        },
+        {
+          tag: "font[color]",
+          getAttrs: (el: HTMLElement) => ({ color: normalizeColor(el.getAttribute("color")) }),
+        },
+      ],
+      toDOM: (mark) =>
+        [
+          "span",
+          {
+            class: "tiku-text-color",
+            "data-tiku-color": mark.attrs.color ?? null,
+            style: mark.attrs.color ? `color: ${mark.attrs.color}` : null,
+          },
+          0,
+        ] as DOMOutputSpec,
     },
   },
 });

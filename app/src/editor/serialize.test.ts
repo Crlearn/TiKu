@@ -114,6 +114,26 @@ describe("markerToDoc / docToMarker", () => {
     expect(docToMarker(markerToDoc("<b>粗$a$粗</b>"))).toBe("<b>粗$a$粗</b>");
   });
 
+  it("字体颜色带值往返，相邻异色各自闭合", () => {
+    const src = "普通<color=#b8452f>朱砂</color><b><color=#2f5a8f>靛蓝</color></b>";
+    const doc = markerToDoc(src);
+    const colors: (string | null)[] = [];
+    doc.descendants((n) => {
+      if (n.isText) {
+        const m = n.marks.find((x) => x.type.name === "color");
+        colors.push(m ? String(m.attrs.color) : null);
+      }
+      return true;
+    });
+    expect(colors).toEqual([null, "#b8452f", "#2f5a8f"]);
+    expect(docToMarker(doc)).toBe(src);
+    expect(docToMarker(markerToDoc(src))).toBe(src);
+    // 大小写归一；非法色值当成普通文字，不进 mark
+    expect(docToMarker(markerToDoc("<color=#ABCDEF>大写</color>"))).toBe("<color=#abcdef>大写</color>");
+    // 非六位色值的开标签不认，只把闭合标签吃掉，文字照常保留
+    expect(docToMarker(markerToDoc("<color=red>无色</color>"))).toBe("<color=red>无色");
+  });
+
   it("删除线 / 上标 / 下标往返", () => {
     const src = "<s>删</s><sup>2</sup><sub>1</sub>";
     const doc = markerToDoc(src);

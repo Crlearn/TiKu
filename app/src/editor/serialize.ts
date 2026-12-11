@@ -23,10 +23,13 @@ const MARK_TAG: Record<MarkName, string> = {
   strike: "s",
   sup: "sup",
   sub: "sub",
+  color: "color",
 };
 
-function marksFrom(names?: MarkName[]): Mark[] {
-  return (names ?? []).map((n) => schema.marks[n].create());
+function marksFrom(names?: MarkName[], color?: string): Mark[] {
+  return (names ?? [])
+    .map((n) => (n === "color" && !color ? null : schema.marks[n].create(n === "color" ? { color } : undefined)))
+    .filter((m): m is Mark => m !== null);
 }
 
 function markNamesOf(node: PMNode): MarkName[] {
@@ -39,9 +42,17 @@ function markNamesOf(node: PMNode): MarkName[] {
         n === "underline" ||
         n === "strike" ||
         n === "sup" ||
-        n === "sub",
+        n === "sub" ||
+        n === "color",
     );
   return MARK_ORDER.filter((m) => names.includes(m));
+}
+
+function colorOf(node: PMNode): string | undefined {
+  const mark = node.marks.find((m) => m.type.name === "color");
+  if (!mark) return undefined;
+  const value = typeof mark.attrs.color === "string" ? mark.attrs.color.toLowerCase() : "";
+  return /^#[0-9a-f]{6}$/.test(value) ? value : undefined;
 }
 
 // ---------------- 字符串 → doc ----------------
@@ -49,7 +60,7 @@ function markNamesOf(node: PMNode): MarkName[] {
 function inlineNode(seg: Segment): PMNode | null {
   switch (seg.type) {
     case "text":
-      return seg.text ? schema.text(seg.text, marksFrom(seg.marks)) : null;
+      return seg.text ? schema.text(seg.text, marksFrom(seg.marks, seg.color)) : null;
     case "math":
       return schema.node(seg.display ? "math_block" : "math_inline", { latex: seg.latex });
     case "image":
@@ -71,7 +82,7 @@ function clozeContent(text: string): PMNode[] {
   const nodes: PMNode[] = [];
   for (const seg of parseContent(text.replace(/\n/g, " "))) {
     if (seg.type === "text") {
-      if (seg.text) nodes.push(schema.text(seg.text, marksFrom(seg.marks)));
+      if (seg.text) nodes.push(schema.text(seg.text, marksFrom(seg.marks, seg.color)));
       continue;
     }
     // 填空里不再嵌套填空，遇到就按原文当文本
@@ -103,7 +114,7 @@ export function markerToDoc(src: string): PMNode {
       // 不该再额外造一个空段落，否则每次往返都会多出一行空白。
       const parts = seg.text.split("\n");
       parts.forEach((part, i) => {
-        if (part) inline.push(schema.text(part, marksFrom(seg.marks)));
+        if (part) inline.push(schema.text(part, marksFrom(seg.marks, seg.color)));
         if (i < parts.length - 1) {
           const last = blocks[blocks.length - 1];
           if (inline.length || (last && last.type.name === "paragraph")) flush();
@@ -147,6 +158,8 @@ function inlineMarker(parent: PMNode): string {
   let out = "";
   /** 已经打开、还没闭合的样式标签；原子的公式/图片/填空不打断它们 */
   const open: MarkName[] = [];
+  /** 当前打开的字体色：相邻文字颜色不同时必须先闭合再重开 */
+  let openColor: string | undefined;
   const closeSome = (want: MarkName[]) => {
     for (let i = open.length - 1; i >= 0; i--) {
       if (!want.includes(open[i])) {
@@ -155,10 +168,10 @@ function inlineMarker(parent: PMNode): string {
       }
     }
   };
-  const openSome = (want: MarkName[]) => {
+  const openSome = (want: MarkName[], color?: string) => {
     for (const m of want) {
       if (!open.includes(m)) {
-        out += `<${MARK_TAG[m]}>`;
+        out += m === "color" && color ? `<color=${color}>` : `<${MARK_TAG[m]}>`;
         open.push(m);
       }
     }
@@ -169,8 +182,15 @@ function inlineMarker(parent: PMNode): string {
       case "text": {
         // 相邻文字节点的样式可能不同，先补齐差异再写字
         const want = markNamesOf(child);
+        const c = colorOf(child);
+        if (open.includes("color") && openColor !== c) {
+          out += "</color>";
+          open.splice(open.indexOf("color"), 1);
+          openColor = undefined;
+        }
         closeSome(want);
-        openSome(want);
+        openSome(want, c);
+        openColor = want.includes("color") ? c : undefined;
         out += escapeText(child.text ?? "");
         break;
       }
@@ -373,7 +393,7 @@ export function valueToPlain(value: unknown): string {
  * 图片同理交给组件出缩略图；填空在列表里就是普通文字，不做任何标记。
  */
 export type PreviewSeg =
-  | { kind: "text"; text: string }
+  | { kind: "text"; text: string; color?: string }
   | { kind: "math"; latex: string }
   | { kind: "image"; asset: string; alt: string };
 
@@ -390,7 +410,7 @@ export function docToPreviewSegments(doc: PMNode, budget = 120): PreviewSeg[] {
   let used = 0;
   let done = false;
 
-  const pushRaw = (text: string) => {
+  const pushRaw = (text: string, color?: string) => {
     if (done || !text) return;
     const room = budget - used;
     if (room <= 0) {
@@ -398,18 +418,18 @@ export function docToPreviewSegments(doc: PMNode, budget = 120): PreviewSeg[] {
       return;
     }
     if (text.length > room) {
-      out.push({ kind: "text", text: text.slice(0, room) + "…" });
+      out.push({ kind: "text", text: text.slice(0, room) + "…", color });
       used = budget;
       done = true;
       return;
     }
-    out.push({ kind: "text", text });
+    out.push({ kind: "text", text, color });
     used += text.length;
   };
 
   /** 文字原样保留空格；列表预览也要能看见行首缩进 */
-  const pushText = (raw: string) => {
-    pushRaw(raw.replace(/\t/g, " "));
+  const pushText = (raw: string, color?: string) => {
+    pushRaw(raw.replace(/\t/g, " "), color);
   };
 
   doc.forEach((block, _offset, index) => {
@@ -431,7 +451,7 @@ export function docToPreviewSegments(doc: PMNode, budget = 120): PreviewSeg[] {
       if (done) return;
       switch (child.type.name) {
         case "text":
-          pushText(child.text ?? "");
+          pushText(child.text ?? "", colorOf(child));
           break;
         case "math_inline":
         case "math_block":
