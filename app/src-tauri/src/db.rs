@@ -277,6 +277,23 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         rename_knowledge_notetype(conn)?;
         conn.pragma_update(None, "user_version", 15)?;
     }
+    if version < 16 {
+        // 「基础问答」更名为「问答」：下拉框里更短，也和 Anki 导出的叫法一致。
+        // 同样只改内置那张（固定 id + 原名），用户改过名的不动。
+        rename_qa_notetype(conn)?;
+        conn.pragma_update(None, "user_version", 16)?;
+    }
+    Ok(())
+}
+
+/// v15 → v16：把内置「基础问答」改名为「问答」。
+fn rename_qa_notetype(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE notetype
+         SET name = '问答', updated_at = ?1
+         WHERE id = '00000000-0000-0000-0000-000000000001' AND name = '基础问答'",
+        params![now_ms()],
+    )?;
     Ok(())
 }
 
@@ -868,7 +885,7 @@ fn seed_notetypes(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "00000000-0000-0000-0000-000000000001",
-            "基础问答",
+            "问答",
             "QA",
             r#"[{"name":"问题","order":0},{"name":"答案","order":1},{"name":"解析","order":2}]"#,
             r#"[{"name":"Card 1","front":"{{问题}}","back":"{{答案}}"}]"#,

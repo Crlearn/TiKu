@@ -1450,8 +1450,13 @@ mod tests {
 
         let text = fs::read_to_string(&out).unwrap();
         assert!(text.starts_with('\u{feff}'), "缺 BOM，Excel 会乱码");
-        // v14 起每个库都内置「一带多」题型，宽表字段取各题型并集，「内容」列固定在表头里
-        assert!(text.contains("卡组,类型,内容,问题,答案"), "表头不对：{text}");
+        // v14 起每个库都内置「一带多」题型，宽表字段取各题型并集。
+        // 题型改名会改变 ORDER BY name 的顺序，所以这里按列名核对，不写死排列。
+        let header = text.lines().next().unwrap_or("");
+        assert!(header.starts_with("\u{feff}卡组,类型,"), "表头不对：{header}");
+        for name in ["内容", "问题", "答案"] {
+            assert!(header.split(',').any(|h| h == name), "表头缺 {name}：{header}");
+        }
         // 逗号触发整体加引号，内部引号翻倍
         assert!(
             text.contains("\"公考, 行测\""),

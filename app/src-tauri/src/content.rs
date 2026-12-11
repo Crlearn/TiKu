@@ -41,20 +41,37 @@ fn escape_text(text: &str) -> String {
     text.replace('$', "\\$")
 }
 
-/// 文字样式 mark → 标签名。规范顺序 bold / italic / underline / strike / sup / sub，往返才稳定
-fn mark_tag(name: &str) -> Option<&'static str> {
+/// 文字样式 mark → 标签名。规范顺序 bold / italic / underline / strike / sup / sub / color，往返才稳定
+/// 字体色带值，写成 `color=#rrggbb`，其他样式仍是裸标签名。
+fn mark_tag(name: &str, mark: &Value) -> Option<String> {
     match name {
-        "bold" => Some("b"),
-        "italic" => Some("i"),
-        "underline" => Some("u"),
-        "strike" => Some("s"),
-        "sup" => Some("sup"),
-        "sub" => Some("sub"),
+        "bold" => Some("b".to_string()),
+        "italic" => Some("i".to_string()),
+        "underline" => Some("u".to_string()),
+        "strike" => Some("s".to_string()),
+        "sup" => Some("sup".to_string()),
+        "sub" => Some("sub".to_string()),
+        "color" => {
+            let raw = mark
+                .get("attrs")
+                .and_then(|a| a.get("color"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let valid = raw.len() == 7
+                && raw.starts_with('#')
+                && raw[1..].chars().all(|c| c.is_ascii_hexdigit());
+            valid.then(|| format!("color={raw}"))
+        }
         _ => None,
     }
 }
 
 fn mark_rank(tag: &str) -> usize {
+    if tag.starts_with("color=#") {
+        return 6;
+    }
     match tag {
         "b" => 0,
         "i" => 1,
@@ -67,14 +84,16 @@ fn mark_rank(tag: &str) -> usize {
 }
 
 /// 取文本节点的样式标签，按规范顺序排好（PM 已经排过，这里只兜底）
-fn marks_of(node: &Value) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = node
+fn marks_of(node: &Value) -> Vec<String> {
+    let mut out: Vec<String> = node
         .get("marks")
         .and_then(|m| m.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|m| m.get("type").and_then(|t| t.as_str()))
-                .filter_map(mark_tag)
+                .filter_map(|m| {
+                    let name = m.get("type").and_then(|t| t.as_str())?;
+                    mark_tag(name, m)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -260,7 +279,8 @@ fn raw_text(node: &Value) -> String {
 fn inline_marker(parent: &Value, gid: i64, reveal: bool, mark: bool) -> String {
     let mut out = String::new();
     // 已经打开、还没闭合的样式标签；公式/图片/填空是原子节点，不打断它们
-    let mut open: Vec<&'static str> = Vec::new();
+    // 字体色标签带值：color=#rrggbb，闭合时只写标签名
+    let mut open: Vec<String> = Vec::new();
 
     for node in children(parent) {
         match kind(node) {
@@ -271,7 +291,8 @@ fn inline_marker(parent: &Value, gid: i64, reveal: bool, mark: bool) -> String {
                 while i > 0 {
                     i -= 1;
                     if !want.contains(&open[i]) {
-                        out.push_str(&format!("</{}>", open[i]));
+                        let name = open[i].split('=').next().unwrap_or(&open[i]);
+                        out.push_str(&format!("</{name}>"));
                         open.remove(i);
                     }
                 }
@@ -339,7 +360,8 @@ fn inline_marker(parent: &Value, gid: i64, reveal: bool, mark: bool) -> String {
     }
     // 逆序收尾，标签必须按打开的反序闭合
     for tag in open.iter().rev() {
-        out.push_str(&format!("</{tag}>"));
+        let name = tag.split('=').next().unwrap_or(tag);
+        out.push_str(&format!("</{name}>"));
     }
     out
 }
@@ -706,6 +728,34 @@ mod tests {
         );
         // 纯文本不带标签，索引里搜「加粗」还能命中
         assert_eq!(to_plain(&d), "普通 加粗 又粗又斜 a ");
+    }
+
+    #[test]
+    fn text_color_becomes_tagged_marker() {
+        let d = doc(vec![para(vec![
+            text("普通 "),
+            json!({
+                "type": "text",
+                "text": "朱砂",
+                "marks": [{ "type": "color", "attrs": { "color": "#B8452F" } }]
+            }),
+            json!({
+                "type": "text",
+                "text": "靛蓝",
+                "marks": [{ "type": "color", "attrs": { "color": "#2f5a8f" } }, { "type": "bold" }]
+            }),
+            // 非法色值当没有颜色，别把任意 CSS 写进标记串
+            json!({
+                "type": "text",
+                "text": "坏色",
+                "marks": [{ "type": "color", "attrs": { "color": "expression(...)" } }]
+            }),
+        ])]);
+        assert_eq!(
+            to_marker(&d, -1, true),
+            "普通 <color=#b8452f>朱砂</color><b><color=#2f5a8f>靛蓝</color></b>坏色"
+        );
+        assert_eq!(to_plain(&d), "普通 朱砂靛蓝坏色");
     }
 
     #[test]

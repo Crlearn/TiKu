@@ -5,7 +5,7 @@
 //! 带设置里那串 token——不然任意网页都能往你的题库里塞内容。
 //!
 //! 入库复用 `importer` 的「按名字合并卡组 + 内容指纹去重 + 整批事务」，
-//! 自己不另写一套写库逻辑。题型按 `type` 找本机已有的（基础问答 / 选择题 /
+//! 自己不另写一套写库逻辑。题型按 `type` 找本机已有的（问答 / 选择题 /
 //! 正反面 / 填空），字段名跟着本机题型走，所以收进来的卡能直接进现有调度。
 //!
 //! 为什么用独立线程 + 独立 SQLite 连接：Tauri 的命令都跑在主连接上，
@@ -625,7 +625,7 @@ fn canonical_notetype(ty: &str) -> (String, String, String, String) {
             r#"[{"name":"Card 1","front":"{{cloze:内容}}","back":"{{cloze:内容}}"}]"#.into(),
         ),
         _ => (
-            "基础问答".into(),
+            "问答".into(),
             "QA".into(),
             r#"[{"name":"问题","order":0},{"name":"答案","order":1},{"name":"解析","order":2}]"#.into(),
             r#"[{"name":"Card 1","front":"{{问题}}","back":"{{答案}}"}]"#.into(),

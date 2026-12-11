@@ -1495,7 +1495,7 @@ fn question_fields(q: &DraftQuestion) -> Value {
 fn nt_row(ext: &str) -> Value {
     match ext {
         "nt-qa" => json!({
-            "id": "nt-qa", "name": "基础问答", "type": "QA",
+            "id": "nt-qa", "name": "问答", "type": "QA",
             "fields": [
                 { "name": "问题", "order": 0 },
                 { "name": "答案", "order": 1 },
